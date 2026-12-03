@@ -47,6 +47,16 @@ void conn_forward_interest(int closed, int client_eof, int target_eof,
  * 確保 5 秒掃描與事件迴圈內的回收判定永遠一致、不會各自漂移。 */
 int conn_forward_grace_expired(time_t now, time_t eof_since, time_t grace);
 
+/* [2026-12-04] 半關閉後「該不該回收」的完整判定：grace 屆滿 **且** 最近 grace
+ * 秒內沒有任何實際進展（last_progress 太舊；0 表示從未進展）。
+ *
+ * 為什麼不能只看時間：對端 FIN 之後，我們可能還在把緩衝區裡的資料推給客戶端
+ * （大 body + 慢速客戶端）。那種連線每秒都在前進，只是走得慢；用固定 2 秒砍掉
+ * 它，客戶端會拿到乾淨的 EOF 卻少了一截 body —— 完全沒有錯誤訊息，最難查的
+ * 那種。反過來說，真正卡住的連線（keep-alive target、客戶端不再讀）last_progress
+ * 不會前進，仍然在 2 秒後被回收，CLOSE_WAIT 的防護沒有被削弱。 */
+int conn_forward_eof_reap(time_t now, time_t eof_since, time_t last_progress, time_t grace);
+
 /* ================= 出口停滯（stall）判定 =================
  *
  * 為什麼需要：電信端在核心網側換出口（NAT 重綁、PGW/UPF 錨點遷移）時，

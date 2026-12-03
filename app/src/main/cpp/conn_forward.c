@@ -15,13 +15,18 @@ void conn_forward_interest(int closed, int client_eof, int target_eof,
         }
         if (t2c_pending) c_ev |= CONN_FWD_OUT;
 
-        // target fd：未半關閉才 arm RDHUP/IN（半關閉後不會再有資料送達，
-        // 持續 arm 只會讓 level-triggered RDHUP 反覆觸發 = 熱迴圈）；
-        // c2t 緩衝有待送出資料才需要 OUT（可寫給 target）。
-        if (!target_eof) {
-            t_ev = CONN_FWD_RDHUP;
-            if (!t2c_pending) t_ev |= CONN_FWD_IN;
-        }
+        // target fd：未半關閉才 arm RDHUP（半關閉後持續 arm 只會讓 level-triggered
+        // RDHUP 反覆觸發 = 熱迴圈）。
+        //
+        // ⚠️ [2026-12-04 修正] IN 不能跟著一起關掉。FIN 只代表「對端不會再送」，
+        // 不代表「我們的接收緩衝區已經空了」—— 對端在 FIN 之前送出的資料還躺在
+        // 緩衝區裡等我們讀。舊版一旦看到 RDHUP 就 disarm IN，於是「大 body + 慢速
+        // 客戶端」會在下載途中停止讀取：事件迴圈再也不被喚醒，剩下的資料只能等
+        // 2 秒 grace 被強制回收 → 客戶端拿到乾淨的 EOF 但 body 少了一截（實測
+        // 512KB 只收到 320~425KB，且不會有任何錯誤訊息）。
+        // IN 是 level-triggered：資料讀完後自然不再就緒，不會造成熱迴圈。
+        if (!target_eof) t_ev = CONN_FWD_RDHUP;
+        if (!t2c_pending) t_ev |= CONN_FWD_IN;
         if (c2t_pending) t_ev |= CONN_FWD_OUT;
     }
 
@@ -32,6 +37,16 @@ void conn_forward_interest(int closed, int client_eof, int target_eof,
 int conn_forward_grace_expired(time_t now, time_t eof_since, time_t grace) {
     if (eof_since == 0) return 0; /* 尚未 FIN */
     return (now - eof_since >= grace) ? 1 : 0;
+}
+
+int conn_forward_eof_reap(time_t now, time_t eof_since, time_t last_progress, time_t grace) {
+    if (!conn_forward_grace_expired(now, eof_since, grace)) return 0;
+    /* 最近 grace 秒內還有實際進展（慢速客戶端仍在收資料）→ 不能回收，否則會把
+     * 「還在傳」的連線當成「卡住」砍掉，客戶端看到乾淨 EOF 卻少了尾巴。
+     * 用「距離上次進展」而不是「FIN 之後有沒有進展」：前者在客戶端中途停住時
+     * 仍會準時回收（CLOSE_WAIT 防護不變），後者會讓它一路撐到 300 秒 idle 逾時。 */
+    if (last_progress != 0 && now - last_progress < grace) return 0;
+    return 1;
 }
 
 int conn_stall_expired(time_t now, time_t last_progress,

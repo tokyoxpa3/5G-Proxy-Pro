@@ -174,6 +174,68 @@ static void *echo_server(void *arg) {
     return NULL;
 }
 
+// ---------- [關閉模式 2026-12-04] 一次性大回應伺服器 ----------
+//
+// 重現「正常完成卻被 RST」的客戶端視角。回應刻意大於對端接收緩衝區，客戶端又
+// 刻意不立刻讀，讓代理的送佇列確實積壓 —— 這正是蜂巢 RTT 下的常態。
+// 此時若代理用 SO_LINGER(0) 關閉（1.8.0 的行為），對端會先讀到一批資料、然後
+// 收到 RST（read 回 -1/ECONNRESET），而不是乾淨的 EOF；客戶端若「讀到 EOF 才
+// 算完成」，就會掉尾巴（NR 的查 IP 就是這樣被判失敗）。
+#define BIGRESP_PORT 21083
+#define BIGRESP_BYTES (512 * 1024)
+
+static unsigned char g_bigresp[BIGRESP_BYTES];
+
+static void *bigresp_conn(void *arg) {
+    int fd = (int)(long)arg;
+    struct timeval tv = { 10, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+    char req[512];
+    if (recv(fd, req, sizeof(req), 0) <= 0) { close(fd); return NULL; } // 收到請求就回應
+    size_t off = 0;
+    while (off < BIGRESP_BYTES) {
+        ssize_t s = send(fd, g_bigresp + off, BIGRESP_BYTES - off, MSG_NOSIGNAL);
+        if (s <= 0) break;
+        off += (size_t)s;
+    }
+    close(fd); // FIN：這是「正常完成」，不是中斷
+    return NULL;
+}
+
+static void *bigresp_server(void *arg) {
+    (void)arg;
+    for (int i = 0; i < BIGRESP_BYTES; i++) g_bigresp[i] = (unsigned char)(i * 7 + 3);
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { perror("bigresp socket"); return NULL; }
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(BIGRESP_PORT);
+    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(srv, 64) < 0) {
+        perror("bigresp bind/listen");
+        close(srv);
+        return NULL;
+    }
+    int fl = fcntl(srv, F_GETFL, 0);
+    fcntl(srv, F_SETFL, fl | O_NONBLOCK);
+    while (!g_echo_stop) {
+        struct pollfd pfd = { srv, POLLIN, 0 };
+        if (poll(&pfd, 1, 100) <= 0) continue;
+        for (;;) {
+            int c = accept(srv, NULL, NULL);
+            if (c < 0) break;
+            pthread_t t;
+            if (pthread_create(&t, NULL, bigresp_conn, (void *)(long)c) == 0) pthread_detach(t);
+            else close(c);
+        }
+    }
+    close(srv);
+    return NULL;
+}
+
 // ---------- 測試工具：blocking 收發（帶 timeout 防卡死） ----------
 static void set_io_timeout(int fd, int sec) {
     struct timeval tv = { sec, 0 };
@@ -514,6 +576,93 @@ static unsigned long long fd_socket_inode(int fd) {
     return strtoull(buf + 8, NULL, 10);
 }
 
+// [關閉模式 2026-12-04] 正常完成的連線必須以 FIN 結束，不得 RST。
+//
+// 客戶端刻意「先不讀」再讀：這讓代理的送佇列真的積壓（蜂巢 RTT 下這是常態，
+// 不是特例）。回 0 = 完整收到且乾淨 EOF；回 -1 = 掉資料或被 RST。
+static int test_normal_close_is_fin(void) {
+    int c = connect_proxy_retry();
+    if (c < 0) return -1;
+    if (proxy_open_tunnel(c, "127.0.0.1", BIGRESP_PORT) != 0) { close(c); return -1; }
+
+    const char *req = "GET / HTTP/1.0\r\nHost: bigresp\r\n\r\n";
+    if (send(c, req, strlen(req), 0) != (ssize_t)strlen(req)) { close(c); return -1; }
+
+    // 慢速客戶端：等代理把回應寫滿送佇列、對端視窗關閉
+    usleep(200 * 1000);
+
+    size_t got = 0;
+    int reset = 0, bad = 0, timedout = 0;
+    unsigned char buf[65536];
+    for (;;) {
+        ssize_t n = recv(c, buf, sizeof(buf), 0);
+        if (n > 0) {
+            if (got + (size_t)n > BIGRESP_BYTES) { bad = 1; break; }
+            if (memcmp(buf, g_bigresp + got, (size_t)n) != 0) { bad = 1; break; }
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) break; // 乾淨 EOF（FIN）
+        if (errno == EAGAIN || errno == EWOULDBLOCK) { timedout = 1; break; }
+        reset = 1; // ECONNRESET：對端用 RST 收尾
+        break;
+    }
+    close(c);
+
+    if (bad) {
+        fprintf(stderr, "  normal_close: 內容不符（got=%zu）\n", got);
+        return -1;
+    }
+    if (timedout) {
+        fprintf(stderr, "  normal_close: 讀取逾時（got=%zu/%d）\n", got, BIGRESP_BYTES);
+        return -1;
+    }
+    if (reset) {
+        fprintf(stderr, "  normal_close: 收到 RST，只拿到 %zu/%d bytes\n", got, BIGRESP_BYTES);
+        return -1;
+    }
+    if (got != BIGRESP_BYTES) {
+        fprintf(stderr, "  normal_close: 資料不完整 %zu/%d\n", got, BIGRESP_BYTES);
+        return -1;
+    }
+    return 0;
+}
+
+// 同上，但 CONNECT 用 ATYP=0x03（網域）—— 客戶端把解析交給代理（Remote DNS）。
+//
+// 為什麼要單獨測：既有測試只用 ATYP=0x01，ATYP=0x03 的「先讀長度欄、再讀域名」
+// 這條路徑完全沒被走過。這正是 SOCKS5 實作最常見的 off-by-N（多讀/少讀 N bytes
+// 會把隧道 payload 吃掉），NR 端的 C 實作就踩過同型的坑。5G-Proxy-Client 開
+// Remote DNS 時走的就是這條路。
+static int proxy_open_tunnel_domain(int c, const char *host, int port) {
+    unsigned char buf[300];
+    buf[0] = 0x05; buf[1] = 0x01; buf[2] = 0x00;
+    if (send(c, buf, 3, 0) != 3) return -1;
+    if (recv(c, buf, 2, MSG_WAITALL) != 2) return -1;
+    if (buf[0] != 0x05 || buf[1] != 0x00) return -1;
+
+    size_t hl = strlen(host);
+    if (hl == 0 || hl > 255) return -1;
+    buf[0] = 0x05; buf[1] = 0x01; buf[2] = 0x00; buf[3] = 0x03;
+    buf[4] = (unsigned char)hl;
+    memcpy(buf + 5, host, hl);
+    buf[5 + hl] = (unsigned char)(port >> 8);
+    buf[6 + hl] = (unsigned char)(port & 0xFF);
+    if (send(c, buf, 7 + hl, 0) != (ssize_t)(7 + hl)) return -1;
+
+    if (recv(c, buf, 4, MSG_WAITALL) != 4) return -1;
+    if (buf[0] != 0x05 || buf[1] != 0x00) return -1;
+    int rest;
+    if (buf[3] == 0x01) rest = 4 + 2;
+    else if (buf[3] == 0x04) rest = 16 + 2;
+    else if (buf[3] == 0x03) {
+        if (recv(c, buf, 1, MSG_WAITALL) != 1) return -1;
+        rest = buf[0] + 2;
+    } else return -1;
+    if (recv(c, buf, rest, MSG_WAITALL) != rest) return -1;
+    return 0;
+}
+
 int main(void) {
     int failed = 0;
 
@@ -522,6 +671,8 @@ int main(void) {
     pthread_create(&echo_tid, NULL, echo_server, NULL);
     pthread_t udp_echo_tid;
     pthread_create(&udp_echo_tid, NULL, udp_echo_server, NULL);
+    pthread_t bigresp_tid;
+    pthread_create(&bigresp_tid, NULL, bigresp_server, NULL);
 
     // 2. 起代理（只綁 loopback）
     const char *addrs[] = { "127.0.0.1" };
@@ -547,6 +698,34 @@ int main(void) {
         failed = 1;
     } else {
         printf("PASS: single round-trip echo\n");
+    }
+
+    // 4c. [關閉模式回歸 2026-12-04] 正常完成的連線必須以 FIN 結束。
+    //     舊版（1.8.0）對每一條連線都用 SO_LINGER(0) 關閉 → 慢速客戶端掉尾巴，
+    //     且收到 RST（NR 的 WinError 10054）。此處以真實 socket 重現該情境。
+    if (test_normal_close_is_fin() != 0) {
+        fprintf(stderr, "FAIL: normal close must end with FIN, not RST\n");
+        failed = 1;
+    } else {
+        printf("PASS: normal close ends with FIN (no truncation, no RST)\n");
+    }
+
+    // 4d. [ATYP=3 覆蓋] 客戶端用網域 CONNECT（Remote DNS），伺服器自行解析並建隧道。
+    {
+        int c = connect_proxy_retry();
+        int ok = 0;
+        if (c >= 0) {
+            if (proxy_open_tunnel_domain(c, "localhost", ECHO_PORT) == 0) {
+                ok = (echo_on_fd(c, "domain-connect", 14) == 0);
+            }
+            close(c);
+        }
+        if (!ok) {
+            fprintf(stderr, "FAIL: ATYP=3 (domain) CONNECT round-trip\n");
+            failed = 1;
+        } else {
+            printf("PASS: ATYP=3 (domain) CONNECT round-trip\n");
+        }
     }
 
     // 4b. [流量統計回歸] 送出一段已知大小的資料，確認 tx（上傳）與 rx（下載）都

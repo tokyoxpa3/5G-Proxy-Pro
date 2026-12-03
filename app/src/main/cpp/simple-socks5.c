@@ -554,7 +554,17 @@ static void* worker_loop_safe(void* arg) {
                         ssize_t sent = 0;
                         if (try_send(full->client_fd, full->t2c_buf, &full->t2c_len, &full->t2c_off, &sent) < 0) fatal_error = 1;
                         if (sent > 0) { full->total_bytes += (uint64_t)sent; full->last_progress = now; }
-                    } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) fatal_error = 1;
+                    } else if (r == 0) {
+                        // [關閉模式] target 送 FIN：這是「伺服器把回應送完」的正常結束，
+                        // 不是故障。誤判成 abortive 會讓同一條正常完成的連線被 RST，
+                        // 對端因而丟棄尚未讀出的最後一批資料。
+                        // （這條路徑與下方 MSG_PEEK 的 FIN 偵測是同一件事的兩種時序：
+                        //   先看到 RDHUP 就由 peek 收斂，先讀到 0 就由這裡收斂。）
+                        fatal_error = 1;
+                        normal_end = 1;
+                    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        fatal_error = 1;
+                    }
                 }
             }
 
@@ -593,7 +603,7 @@ static void* worker_loop_safe(void* arg) {
                     // [可測抽離] grace 判定抽至 conn_forward_grace_expired（純函式）。
                     // [關閉模式] 這是「資料已全部轉發、只是等不到 target FIN」的正常
                     // 結束，不是故障 ⇒ 標記 normal_end，讓 finalize 走 FIN。
-                    if (conn_forward_grace_expired(now, full->eof_since, CONN_FWD_GRACE_SEC)) {
+                    if (conn_forward_eof_reap(now, full->eof_since, full->last_progress, CONN_FWD_GRACE_SEC)) {
                         fatal_error = 1;
                         normal_end = 1;
                     }
@@ -661,8 +671,9 @@ static void* worker_loop_safe(void* arg) {
                 // 與事件迴圈內的同名判定共用同一函式與同一常數，杜絕漂移。
                 int idle_to = (now - curr->last_active > IDLE_TIMEOUT_SEC);
                 int ceof_grace = curr->client_eof &&
-                    conn_forward_grace_expired(now, curr->eof_since, CONN_FWD_GRACE_SEC);
-                int teof_grace = conn_forward_grace_expired(now, curr->target_eof_since, CONN_FWD_GRACE_SEC);
+                    conn_forward_eof_reap(now, curr->eof_since, curr->last_progress, CONN_FWD_GRACE_SEC);
+                int teof_grace = conn_forward_eof_reap(now, curr->target_eof_since,
+                                                       curr->last_progress, CONN_FWD_GRACE_SEC);
                 if (curr->magic == CONN_MAGIC && !curr->closed && atomic_load(&curr->registered) &&
                     (idle_to || ceof_grace || teof_grace)) {
                     // [關閉模式] 只有「單純 idle 逾時」算異常中斷；兩種 grace 屆滿都是
@@ -2222,14 +2233,15 @@ static int do_auth_check(int client_fd, unsigned char *buf, const char *auth_use
 
     if (recv(client_fd, buf, 2, MSG_WAITALL) != 2 || buf[0] != 0x01) return -1;
     ulen = buf[1];
-    if (ulen == 0 || ulen > 255) return -1;
+    // ulen/plen 都是單 byte（0..255），"大於 255" 這種檢查永遠為假，
+    // 舊版留著只會在 gcc 產生 -Wtype-limits 噪音；真正要擋的是 ulen == 0。
+    if (ulen == 0) return -1;
     // 帳號與密碼各用獨立緩衝（ulen/plen 皆為單 byte 0..255），
     // 不再以 buf 上的隱式偏移（buf+2 / buf+258）共享同一塊記憶體
     if (recv(client_fd, user_buf, ulen, MSG_WAITALL) != ulen) return -1;
     if (recv(client_fd, buf, 1, MSG_WAITALL) != 1) return -1;
     plen = buf[0];
-    if (plen > 255) return -1;
-    // 允許 plen == 0：設定的密碼為空時，客戶端可不送密碼
+    // 允許 plen == 0：設定的密碼為空時，客戶端可不送密碼（"plen > 255" 同上，恆假）
     if (plen > 0 && recv(client_fd, pass_buf, plen, MSG_WAITALL) != plen) return -1;
 
     // 帳號與密碼都必須完全相符（啟用認證時兩欄皆非空，因此不再允許空值放行）。

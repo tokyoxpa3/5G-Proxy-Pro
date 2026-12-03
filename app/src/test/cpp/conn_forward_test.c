@@ -46,12 +46,14 @@ static void test_interest(void) {
      * EPOLLRDHUP 會持續就緒，持續 arm 會熱迴圈；target 側不變。 */
     check_interest(0, 1, 0, 0, 0, 0, RDHUP | IN);
 
-    /* 目標端半關閉：[CLOSE_WAIT 修復] target 側完全 disarm（無 RDHUP/IN），
-     * 否則 level-triggered RDHUP 反覆觸發 = 熱迴圈。client 側不變。 */
-    check_interest(0, 0, 1, 0, 0, RDHUP | IN, 0);
+    /* 目標端半關閉：target 側仍保留 IN（不再 arm RDHUP，否則 level-triggered
+     * RDHUP 反覆觸發 = 熱迴圈）。[2026-12-04] IN 必須留著：FIN 只代表對端不再送，
+     * 之前已到達的資料還在接收緩衝區裡，不讀就永遠丟了（大 body + 慢速客戶端
+     * 會掉尾巴，且完全沒有錯誤訊息）。client 側不變。 */
+    check_interest(0, 0, 1, 0, 0, RDHUP | IN, IN);
 
-    /* 兩側皆半關閉：兩側皆完全 disarm（無 RDHUP/IN） */
-    check_interest(0, 1, 1, 0, 0, 0, 0);
+    /* 兩側皆半關閉：client 側全 disarm；target 側保留 IN（理由同上） */
+    check_interest(0, 1, 1, 0, 0, 0, IN);
 
     /* t2c 緩衝有待送資料（target→client）：client 加 OUT；target 因 t2c 非空
      * 停止再讀（無 IN），也無 c2t 待送故無 OUT */
@@ -68,8 +70,9 @@ static void test_interest(void) {
      * client 只剩 OUT（不再 arm RDHUP/IN），target 側不變 */
     check_interest(0, 1, 0, 0, 1, OUT, RDHUP);
 
-    /* 目標端半關閉 + c2t 待送（半關閉的 target 仍可接收，排空剩餘 c2t） */
-    check_interest(0, 0, 1, 1, 0, RDHUP, OUT);
+    /* 目標端半關閉 + c2t 待送（半關閉的 target 仍可接收，排空剩餘 c2t；
+     * target 側仍有 IN 以便讀完 FIN 前已到達的資料） */
+    check_interest(0, 0, 1, 1, 0, RDHUP, IN | OUT);
 }
 
 static void test_interest_null_outputs(void) {
@@ -119,10 +122,37 @@ static void test_should_rst(void) {
     CHECK(conn_forward_should_rst(1, -1) == 0);
 }
 
+/* [半關閉回收] grace 屆滿「且」期間沒有進展才回收。
+ *
+ * 回歸案例（2026-12-04）：只看時間會把「慢速客戶端還在收大 body」的連線砍掉，
+ * 客戶端拿到乾淨 EOF 卻少一截資料（實測 512KB 只收到 320~425KB）。 */
+static void test_eof_reap(void) {
+    const time_t G = CONN_FWD_GRACE_SEC;
+
+    /* 尚未 FIN：不回收 */
+    CHECK(conn_forward_eof_reap(1000, 0, 0, G) == 0);
+
+    /* grace 未到：不回收（即使沒有任何進展） */
+    CHECK(conn_forward_eof_reap(1000, 999, 0, G) == 0);
+
+    /* grace 已到、期間完全沒有進展（keep-alive target / 客戶端不讀）：回收 */
+    CHECK(conn_forward_eof_reap(1000, 998, 0, G) == 1);
+    CHECK(conn_forward_eof_reap(1000, 900, 900, G) == 1);
+
+    /* grace 已到，但最近 grace 秒內還有實際進展（慢速客戶端仍在收）：不回收 */
+    CHECK(conn_forward_eof_reap(1000, 900, 999, G) == 0);
+    CHECK(conn_forward_eof_reap(1000, 900, 1000, G) == 0);
+
+    /* 進展停在 grace 邊界上（now - last_progress == grace）：視為已停滯 → 回收，
+     * 與 conn_forward_grace_expired 的閉區間語意一致 */
+    CHECK(conn_forward_eof_reap(1000, 900, 998, G) == 1);
+}
+
 int main(void) {
     test_interest();
     test_interest_null_outputs();
     test_grace_expired();
+    test_eof_reap();
     test_should_rst();
     if (g_failures == 0) {
         printf("conn_forward_test: ALL PASS\n");
