@@ -95,10 +95,35 @@ static void test_grace_expired(void) {
     CHECK(conn_forward_grace_expired(1000, 1000, 0) == 1);
 }
 
+/* [關閉模式] 正常完成必須走 FIN，只有異常中斷才允許丟棄佇列。
+ *
+ * 回歸案例（2026-12-04）：1.8.0 為了避免 orphan 重傳，讓每條連線都用
+ * SO_LINGER(0) 關閉，判定依據是 TIOCOUTQ —— 但 TIOCOUTQ 是「尚未被 ACK」
+ * 而不是「尚未送出」。蜂巢 RTT 數十毫秒，回應寫完立刻 close 時 ACK 不可能
+ * 已回來，於是幾乎每條正常完成的連線都被 RST，對端（Windows）收到 RST 會
+ * 丟棄尚未讀出的資料 ⇒ 讀到 EOF 才算完成的客戶端掉尾巴。 */
+static void test_should_rst(void) {
+    /* 正常完成：無論佇列還有多少（其實只是還沒 ACK），一律 FIN */
+    CHECK(conn_forward_should_rst(0, 0) == 0);
+    CHECK(conn_forward_should_rst(0, 1) == 0);
+    CHECK(conn_forward_should_rst(0, 65536) == 0);
+
+    /* 異常中斷但佇列已空：RST 與 FIN 等價，選 FIN 讓對端看到乾淨的 EOF */
+    CHECK(conn_forward_should_rst(1, 0) == 0);
+
+    /* 異常中斷且佇列非空：丟棄，不留 orphan 在蜂巢上重傳 */
+    CHECK(conn_forward_should_rst(1, 1) == 1);
+    CHECK(conn_forward_should_rst(1, 1048576) == 1);
+
+    /* 負值（ioctl 失敗時的防禦值）不得被當成「有資料」 */
+    CHECK(conn_forward_should_rst(1, -1) == 0);
+}
+
 int main(void) {
     test_interest();
     test_interest_null_outputs();
     test_grace_expired();
+    test_should_rst();
     if (g_failures == 0) {
         printf("conn_forward_test: ALL PASS\n");
         return 0;

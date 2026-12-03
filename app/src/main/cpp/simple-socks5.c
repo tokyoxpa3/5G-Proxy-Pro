@@ -76,6 +76,10 @@ typedef struct full_conn_t {
     ssize_t c2t_len, c2t_off;
     ssize_t t2c_len, t2c_off;
     int closed; // 標記是否已進入關閉流程（由 list_lock 保護）
+    /* [關閉模式 2026-12-04] 這條連線是「正常完成」還是「異常中斷」。
+     * 只影響 finalize 時用 FIN 還是 RST 關 fd（見 conn_forward_should_rst）：
+     * 正常完成留 FIN 讓資料送完，異常中斷才 RST 丟棄佇列。 */
+    int abortive;
     int client_eof; // 客戶端已 FIN（半關閉）: 停止讀取但繼續轉發 target→client
     time_t eof_since; // client_eof 的起始時間（grace period 用）
     time_t target_eof_since; // target 已 FIN 的起始時間（對稱 client_eof，grace period 用）
@@ -160,19 +164,29 @@ static atomic_llong g_st_abort_rst = 0;    // 關閉時仍有積壓資料、改�
  *   漲到 **201903 頁**（pressure 門檻 178847、上限 268266）→ 核心開始丟封包
  *   → 每條新連線只剩 ~280 KB/s，speedtest 十幾條流加起來剛好 ~40 Mbps。
  *
- * `SO_LINGER(0)` 讓 close 直接送 RST 並丟棄佇列；佇列本來就是空的連線不受影響
- * （照常走正常 FIN，客戶端仍能完整收到最後一段資料）。
+ * `SO_LINGER(0)` 讓 close 直接送 RST 並丟棄佇列。
+ *
+ * ⚠️ [2026-12-04 修正] 這段原本對**每一條**連線生效，那是錯的：
+ * TIOCOUTQ 是「尚未被 ACK」的位元組（write_seq - snd_una），不是「尚未送出」。
+ * 蜂巢 RTT 數十毫秒，回應寫完立刻 close 時 ACK 不可能已回來 ⇒ outq 幾乎恆 > 0
+ * ⇒ **幾乎每一條正常完成的連線都被 RST**。而 RST 會讓對端丟棄接收緩衝區中
+ * 尚未讀出的資料，於是「讀到 EOF 才算完成」的客戶端會掉尾巴（NR 的查 IP 就是
+ * 這樣被判失敗）。
+ *
+ * 現在只有 `abortive` 的連線才可能 RST；正常完成一律 FIN，把剩下的資料交給
+ * 核心送完。判準見 conn_forward_should_rst()。
  */
-static void close_discard(int fd) {
+static void close_conn_fd(int fd, int abortive) {
     if (fd < 0) return;
     int outq = 0;
-    if (ioctl(fd, TIOCOUTQ, &outq) == 0 && outq > 0) {
+    if (ioctl(fd, TIOCOUTQ, &outq) != 0) outq = 0;
+    if (conn_forward_should_rst(abortive, outq)) {
         struct linger lg = { 1, 0 };
         setsockopt(fd, SOL_SOCKET, SO_LINGER, (const void *)&lg, sizeof(lg));
         // 只印前 10 次：release 版沒有週期性 stats，這行是唯一能確認修復生效的證據
         long long n = atomic_fetch_add(&g_st_abort_rst, 1) + 1;
         if (n <= 10) {
-            LOGI("close_discard: RST, dropped %d queued byte(s) (fd=%d, total=%lld)",
+            LOGI("close_conn_fd: RST, dropped %d queued byte(s) (fd=%d, total=%lld)",
                  outq, fd, n);
         }
     }
@@ -378,9 +392,9 @@ static void conn_finalize(full_conn_t *conn) {
     pthread_mutex_unlock(&w->list_lock);
 
     // 關閉 FDs（close 會自動把 fd 從所屬 epoll 移除）
-    // [orphan 修復 2026-11-12] 一律走 close_discard：送佇列還有資料時直接 RST，
-    // 不要留成 orphan 在蜂巢上重複重傳（見 close_discard 的完整說明）。
-    if (conn->client_fd >= 0) { close_discard(conn->client_fd); conn->client_fd = -1; }
+    // [orphan 修復 2026-11-12] 異常中斷且送佇列還有資料時直接 RST，不要留成
+    // orphan 在蜂巢上重複重傳；正常完成則走 FIN（見 close_conn_fd 的完整說明）。
+    if (conn->client_fd >= 0) { close_conn_fd(conn->client_fd, conn->abortive); conn->client_fd = -1; }
     if (conn->target_fd >= 0) {
         // [根因修復 v2 2026-08-23] 實測（HyperOS/Android 15 單連線追蹤）：
         // ParcelFileDescriptor.fromSocket() 是「DUP」語意 —— 同一個 socket
@@ -397,7 +411,7 @@ static void conn_finalize(full_conn_t *conn) {
         // dup 語意下兩邊是不同編號、指向同一描述，先關 Java 端不影響 C 端副本，
         // 描述要等 C 端也 close 後才真正銷毀（發 FIN）。
         release_java_socket(conn->target_fd); // Java 端 socket.close() 收掉原生 fd
-        close_discard(conn->target_fd);
+        close_conn_fd(conn->target_fd, conn->abortive);
         conn->target_fd = -1;
     }
 
@@ -494,6 +508,9 @@ static void* worker_loop_safe(void* arg) {
             uint32_t ev = events[i].events;
             
             int fatal_error = 0;
+            // [關閉模式] 1 = 這是「轉發完成」的正常結束（target FIN / grace 屆滿），
+            // 不是故障。只有非正常結束才會在 finalize 時把佇列用 RST 丟棄。
+            int normal_end = 0;
             // EPOLLRDHUP 不再視為立即致命:對端 FIN 前通常還有一批資料在緩衝區,
             // 直接關閉會把最後一段回應丟掉 (HTTP 200 但 body 不完整)
             if (ev & (EPOLLERR | EPOLLHUP)) fatal_error = 1;
@@ -574,14 +591,27 @@ static void* worker_loop_safe(void* arg) {
                     // 不會發 FIN，否則測速等大量短連線會堆積數百條 CLOSE_WAIT
                     // 消耗 fd，最終拒絕服務。
                     // [可測抽離] grace 判定抽至 conn_forward_grace_expired（純函式）。
-                    if (conn_forward_grace_expired(now, full->eof_since, CONN_FWD_GRACE_SEC)) fatal_error = 1;
+                    // [關閉模式] 這是「資料已全部轉發、只是等不到 target FIN」的正常
+                    // 結束，不是故障 ⇒ 標記 normal_end，讓 finalize 走 FIN。
+                    if (conn_forward_grace_expired(now, full->eof_since, CONN_FWD_GRACE_SEC)) {
+                        fatal_error = 1;
+                        normal_end = 1;
+                    }
                 } else {
                     char tmp;
-                    if (recv(full->target_fd, &tmp, 1, MSG_PEEK) == 0) fatal_error = 1;
+                    // [關閉模式] target 主動 FIN 且緩衝已排空 = 回應完整送達，
+                    // 這是正常結束 ⇒ 走 FIN。RST 會讓對端丟棄尚未讀出的最後一批資料。
+                    if (recv(full->target_fd, &tmp, 1, MSG_PEEK) == 0) {
+                        fatal_error = 1;
+                        normal_end = 1;
+                    }
                 }
             }
 
             if (fatal_error) {
+                // [關閉模式] 走到這裡而 normal_end 未置位的，都是異常中斷
+                // （對端錯誤、收送失敗、逾時…）⇒ 標記 abortive，finalize 時可丟棄佇列。
+                if (!full->closed && !normal_end) full->abortive = 1;
                 // [關鍵] 標記刪除，稍後統一處理
                 // 注意：同一連線的兩個 fd 可能在同一批事件中同時觸發，
                 // 因此不能在事件迴圈內立即 destroy（第二個事件會讀到已釋放記憶體）。
@@ -629,10 +659,15 @@ static void* worker_loop_safe(void* arg) {
                 // finalize 的防禦移除會負責把它解開，避免雙重移除
                 // [可測抽離] grace 判定抽至 conn_forward_grace_expired（純函式），
                 // 與事件迴圈內的同名判定共用同一函式與同一常數，杜絕漂移。
+                int idle_to = (now - curr->last_active > IDLE_TIMEOUT_SEC);
+                int ceof_grace = curr->client_eof &&
+                    conn_forward_grace_expired(now, curr->eof_since, CONN_FWD_GRACE_SEC);
+                int teof_grace = conn_forward_grace_expired(now, curr->target_eof_since, CONN_FWD_GRACE_SEC);
                 if (curr->magic == CONN_MAGIC && !curr->closed && atomic_load(&curr->registered) &&
-                    (now - curr->last_active > IDLE_TIMEOUT_SEC ||
-                    (curr->client_eof && conn_forward_grace_expired(now, curr->eof_since, CONN_FWD_GRACE_SEC)) ||
-                    conn_forward_grace_expired(now, curr->target_eof_since, CONN_FWD_GRACE_SEC))) {
+                    (idle_to || ceof_grace || teof_grace)) {
+                    // [關閉模式] 只有「單純 idle 逾時」算異常中斷；兩種 grace 屆滿都是
+                    // 「資料已轉發完、只是等不到對端 FIN」的正常結束 ⇒ 走 FIN。
+                    curr->abortive = (idle_to && !ceof_grace && !teof_grace) ? 1 : 0;
                     curr->closed = 1;
                     list_remove_locked(me, curr);
                     if (garbage_count < MAX_EVENTS) garbage_list[garbage_count++] = curr;
@@ -662,6 +697,9 @@ static void* worker_loop_safe(void* arg) {
                         LOGI("stall: slot=%d 出口停滯 %llds（上個窗口 %llu bytes），只回收此連線",
                              curr->slot, (long long)(now - curr->last_progress),
                              (unsigned long long)curr->prev_window_bytes);
+                        // [關閉模式] 出口已死，佇列裡的資料永遠送不到 ⇒ 走 RST 丟棄，
+                        // 不要留成 orphan 在蜂巢上重傳（這正是 1.8.0 要解的問題）。
+                        curr->abortive = 1;
                         curr->closed = 1;
                         list_remove_locked(me, curr);
                         if (garbage_count < MAX_EVENTS) garbage_list[garbage_count++] = curr;
@@ -730,6 +768,8 @@ exit_worker:
             // finalize 流程擁有與釋放，重複 unref 會破壞帳目
             list_remove_locked(me, curr);
             if (curr->magic == CONN_MAGIC) {
+                // [關閉模式] 服務停止 = 強制中斷，佇列資料不會再有機會送出 ⇒ RST。
+                curr->abortive = 1;
                 curr->closed = 1;
                 collected[n++] = curr;
             }
@@ -793,6 +833,7 @@ static void handoff_to_worker(int client_fd, int target_fd) {
     full->sampled_bytes = 0;
     full->prev_window_bytes = 0;
     full->closed = 0;
+    full->abortive = 0; // [關閉模式] 槽位重用必須歸零，否則會沿用上一條連線的中斷標記
     full->client_eof = 0;
     full->eof_since = 0;
     full->target_eof_since = 0;

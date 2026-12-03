@@ -78,4 +78,28 @@ int conn_stall_expired(time_t now, time_t last_progress,
                        uint64_t prev_window_bytes, int stall_sec,
                        uint64_t min_bytes);
 
+/* ================= 關閉模式：FIN 還是 RST =================
+ *
+ * 1.8.0 為了避免「換 IP 後把幾 MB 送不出去的資料留成 orphan 重傳 120 秒」，
+ * 讓 conn_finalize 一律走 close_discard（SO_LINGER(0) → RST）。但 RST 是
+ * 「丟棄」語意，對**正常完成**的連線是錯的：
+ *
+ *  - 判斷依據用的是 TIOCOUTQ，而 Linux 的 TIOCOUTQ = write_seq - snd_una，
+ *    也就是「**尚未被 ACK**」的位元組，不是「尚未送出」。
+ *  - 經蜂巢轉發時 RTT 動輒數十毫秒，回應寫入後立刻 close，ACK 不可能已經
+ *    回來 ⇒ outq 幾乎**恆大於 0** ⇒ 幾乎每一條正常完成的連線都被 RST。
+ *  - 對端（Windows 尤其）收到 RST 會丟棄接收緩衝區裡尚未讀出的資料，於是
+ *    「讀到 EOF 才算完成」的客戶端會掉尾巴；NR 的查 IP 就是這樣被判失敗。
+ *
+ * 正確的分法不是看佇列，而是看**為什麼關閉**：
+ *  - 正常完成（target FIN、grace 屆滿、全部資料已寫進 socket）→ FIN。
+ *    資料已在路上，交給核心送完；慢速客戶端也能完整收到。
+ *  - 異常中斷（對端錯誤、收送失敗、idle 逾時、出口停滯、服務停止）→ RST。
+ *    這些情況下佇列裡的資料永遠送不到，留著只會變成 orphan 重傳。
+ *
+ * abortive = 0 一律回 0（FIN）；abortive != 0 且佇列非空才回 1（RST）。
+ * 佇列為空時 RST 與 FIN 等價，用 FIN 讓對端看到乾淨的 EOF。
+ * 純函式，無 socket / epoll 依賴。 */
+int conn_forward_should_rst(int abortive, int queued_bytes);
+
 #endif /* CONN_FORWARD_H */

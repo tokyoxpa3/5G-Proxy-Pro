@@ -47,3 +47,12 @@ int conn_stall_expired(time_t now, time_t last_progress,
     /* 剛才還在高流量、現在卻完全沒有進展 → 出口已死。 */
     return (now - last_progress >= stall_sec) ? 1 : 0;
 }
+
+int conn_forward_should_rst(int abortive, int queued_bytes) {
+    /* 正常完成：資料已交給核心，讓它用 FIN 送完。
+     * 這裡刻意不看 queued_bytes —— TIOCOUTQ 在蜂巢路徑上幾乎恆 > 0（只是
+     * 還沒被 ACK），拿它當「該丟棄」的依據會讓正常連線全部變成 RST。 */
+    if (!abortive) return 0;
+    /* 異常中斷：佇列裡還有東西就丟掉，不留 orphan 在蜂巢上重傳。 */
+    return queued_bytes > 0 ? 1 : 0;
+}
