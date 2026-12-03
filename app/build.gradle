@@ -31,8 +31,12 @@ android {
         //        socket 被 close 成 orphan，在背景對已消失的目標重傳、RTO 退避到
         //        120 秒，灌爆蜂巢上行並把核心 TCP 記憶體推過壓力門檻。現在 close
         //        前先問 TIOCOUTQ，有積壓就 SO_LINGER(0) 直接 RST 丟棄佇列。
-        versionCode 30
-        versionName "1.8.0"
+        // 1.8.1：上面那個修復的兩處副作用。① TIOCOUTQ 是「未 ACK」不是「未送出」，
+        //        蜂巢上幾乎恆 > 0 ⇒ 正常完成的連線也被 RST（對端丟棄未讀資料）。
+        //        ② target FIN 後就 disarm IN，FIN 前已到達的資料再也讀不到 ⇒
+        //        大 body + 慢速客戶端會拿到乾淨 EOF 但少一截。
+        versionCode 31
+        versionName "1.8.1"
         
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'
