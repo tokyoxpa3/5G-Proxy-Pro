@@ -82,6 +82,19 @@ int conn_stall_collapsed(time_t now, time_t last_progress,
     return (window_bytes < peak_bytes / CONN_STALL_COLLAPSE_DIVISOR) ? 1 : 0;
 }
 
+int conn_in_grace_period(time_t now, time_t created_at, int grace_sec) {
+    /* 沒啟用寬限，或建連時刻未知 ⇒ 不保護，維持舊行為。
+     * created_at 沒被初始化時是 0，若這裡回 1 會讓所有連線永遠不被判定，
+     * 那比誤殺更糟（卡住的串流又回到 300 秒）。 */
+    if (grace_sec <= 0 || created_at == 0) return 0;
+
+    /* 系統時鐘被往回調：now - created_at 會是負的，任何比較都失去意義。
+     * 寧可少砍一條，也不要因為時鐘跳動誤殺。 */
+    if (now < created_at) return 1;
+
+    return (now - created_at < (time_t)grace_sec) ? 1 : 0;
+}
+
 int conn_forward_should_rst(int abortive, int queued_bytes) {    /* 正常完成：資料已交給核心，讓它用 FIN 送完。
      * 這裡刻意不看 queued_bytes —— TIOCOUTQ 在蜂巢路徑上幾乎恆 > 0（只是
      * 還沒被 ACK），拿它當「該丟棄」的依據會讓正常連線全部變成 RST。 */

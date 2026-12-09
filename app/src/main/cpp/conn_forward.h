@@ -105,6 +105,29 @@ int conn_forward_eof_reap(time_t now, time_t eof_since, time_t last_progress, ti
 #define CONN_STALL_LOWRATE_SEC        4
 #define CONN_STALL_LOWRATE_MIN_BYTES  (32ULL * 1024ULL)
 
+/* ================= 新建連線的寬限期（2026-12-09） =================
+ *
+ * 低速規則的判定是「2 秒窗口搬了 >=32KB，然後 4 秒沒動靜」。這個條件對
+ * **剛建立的連線**是錯的，原因有兩個，都不涉及出口故障：
+ *
+ *  1. TCP slow start：連線頭幾秒的視窗還在指數成長，2 秒內搬 30~80KB 是
+ *     正常的起步速度，接著短暫停頓等下一個視窗也很正常。
+ *  2. 首個回應的等待：伺服器收到請求後要處理才回（動態 API、資料庫查詢、
+ *     甚至只是 TLS session ticket 的往返）。這段時間 last_progress 當然
+ *     不會動 —— 因為根本還沒有資料可搬。
+ *
+ * 少了這道保護，一條「剛建立、搬了 40KB、伺服器要想 5 秒」的連線會被當成
+ * 出口死掉而 RST，客戶端重連後**再等一次**，比什麼都不做更慢。
+ *
+ * 取 10 秒：大於實測的首回應 p99（約 0.6 秒）一個數量級以上，也涵蓋
+ * slow start 的爬升期；同時遠小於 IDLE_TIMEOUT_SEC(300)，真黑洞的連線
+ * 仍會在 10 + 4 秒內被回收。
+ *
+ * ⚠️ **只套用在低速規則**。速率崩塌規則不需要它：那條要求「曾經 >=128KB/2s」
+ * 的歷史峰值，新建連線根本還沒有峰值，自然不會觸發。
+ */
+#define CONN_STALL_LOWRATE_GRACE_SEC 10
+
 /* ================= 速率崩塌（rate collapse）判定 =================
  *
  * 為什麼還需要第三條規則（2026-12-09 實測）：
@@ -151,6 +174,16 @@ int conn_stall_expired(time_t now, time_t last_progress,
  */
 int conn_stall_collapsed(time_t now, time_t last_progress,
                          uint64_t window_bytes, uint64_t peak_bytes, time_t peak_time);
+
+/* 回 1 表示「連線還太新，低速停滯規則不該評估它」。純函式。
+ *
+ *   created_at  建連時刻（連線整個生命週期內不變；0 表示未知）
+ *   grace_sec   寬限秒數；<=0 表示不啟用寬限
+ *
+ * created_at == 0 時回 0（不保護）—— 保持舊行為，避免欄位沒初始化時
+ * 所有連線永遠不被判定。now < created_at（系統時鐘被往回調）時回 1，
+ * 寧可少砍一條也不要誤殺。 */
+int conn_in_grace_period(time_t now, time_t created_at, int grace_sec);
 
 /* ================= 關閉模式：FIN 還是 RST =================
  *

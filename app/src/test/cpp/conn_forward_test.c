@@ -219,6 +219,37 @@ static void test_stall_collapsed(void) {
     CHECK(conn_stall_collapsed(1050, 1000, PEAK, PEAK, 980) == 0);
 }
 
+/* 新建連線的寬限期：讓低速規則跳過 slow start 與首個回應的等待期。
+ *
+ * 為什麼值得測：這道保護的失效方向是「安靜的」—— 少了它不會有任何錯誤，
+ * 只會讓「剛建立、搬了 40KB、伺服器要想 5 秒」的連線被 RST，客戶端重連後
+ * 再等一次。反過來設得太寬（例如忘了回 0）會讓真黑洞的連線永遠不被回收，
+ * 又退回 300 秒卡頓。兩端都要鎖住。 */
+static void test_grace_period(void) {
+    const time_t T = 1000000;
+    const int G = CONN_STALL_LOWRATE_GRACE_SEC;
+
+    /* 沒啟用寬限、或建連時刻未知 → 不保護（保持舊行為）。
+     * created_at 未初始化是 0；這裡若回 1，所有連線都會永遠不被判定。 */
+    CHECK(conn_in_grace_period(T, T - 1, 0) == 0);
+    CHECK(conn_in_grace_period(T, T - 1, -5) == 0);
+    CHECK(conn_in_grace_period(T, 0, G) == 0);
+
+    /* 剛建立、寬限期內 → 保護 */
+    CHECK(conn_in_grace_period(T, T, G) == 1);
+    CHECK(conn_in_grace_period(T, T - 1, G) == 1);
+    CHECK(conn_in_grace_period(T, T - 9, G) == 1);
+
+    /* 邊界：剛好滿 10 秒 → 寬限結束（用 < 而非 <=） */
+    CHECK(conn_in_grace_period(T, T - 10, G) == 0);
+
+    /* 真黑洞不會被寬限放過：10 + 4 秒後低速規則仍會回收 */
+    CHECK(conn_in_grace_period(T, T - 14, G) == 0);
+
+    /* 系統時鐘被往回調（now < created_at）→ 保護，不因時鐘跳動誤殺 */
+    CHECK(conn_in_grace_period(T, T + 100, G) == 1);
+}
+
 int main(void) {
     test_interest();
     test_interest_null_outputs();
@@ -227,6 +258,7 @@ int main(void) {
     test_should_rst();
     test_stall_expired();
     test_stall_collapsed();
+    test_grace_period();
     if (g_failures == 0) {
         printf("conn_forward_test: ALL PASS\n");
         return 0;

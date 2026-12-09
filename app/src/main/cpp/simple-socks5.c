@@ -41,7 +41,7 @@ extern void release_java_socket(int fd);
 
 /* 每次改動 native 行為就更新這一行：它是「這支 .so 到底是哪個版本」的唯一
  * 可信來源（dumpsys 的 versionCode 只代表磁碟上的 APK，不代表已載入的 .so）。 */
-#define NR_PROXY_BUILD_TAG "1.8.4 / udp-buf2M + nodelay-at-accept + rate-collapse"
+#define NR_PROXY_BUILD_TAG "1.8.5 / udp-buf2M + nodelay-at-accept + rate-collapse + lowrate-grace"
 
 #define BUFFER_SIZE (64 * 1024)
 #define MAX_EVENTS 512
@@ -100,6 +100,12 @@ typedef struct full_conn_t {
     // （ADD 進行中事件若提前送達，會與 handoff 的初始化競態）
     atomic_int registered;
 
+    /* [低速停滯寬限 2026-12-09] 建連時刻，**整個生命週期不變**（slot 重用時
+     * 在 init 區重設）。低速停滯規則用它跳過 slow start 與首個回應的等待期：
+     * 一條剛建立、搬了 40KB、伺服器要想 5 秒的連線，在舊版會被當成出口死掉
+     * 而 RST，客戶端重連後再等一次 —— 比什麼都不做更慢。
+     * ⚠️ 不能用 last_active 代替：那個會被任何 epoll 事件刷新。 */
+    time_t created_at;
     time_t last_active;
     /* [出口停滯偵測] last_active 由「任何 epoll 事件」刷新（含對端可讀但無資料、
      * 純事件喚醒），last_progress 只在「真的把位元組推給對端」時刷新。
@@ -884,7 +890,11 @@ static void* worker_loop_safe(void* arg) {
                     const char *why = NULL;
                     if (!fcurr->client_eof && !fcurr->target_eof_since &&
                         fcurr->t2c_len == 0) {
-                        if (conn_stall_expired(now, fcurr->last_progress,
+                        /* 寬限期只套用在低速規則：崩塌規則需要「曾經很快」的
+                         * 歷史峰值，新連線本來就不會有峰值，不需要再擋一次。 */
+                        if (!conn_in_grace_period(now, fcurr->created_at,
+                                                  CONN_STALL_LOWRATE_GRACE_SEC) &&
+                            conn_stall_expired(now, fcurr->last_progress,
                                                fcurr->fast_window_bytes,
                                                CONN_STALL_LOWRATE_SEC,
                                                CONN_STALL_LOWRATE_MIN_BYTES)) {
@@ -1016,6 +1026,8 @@ static void handoff_to_worker(int client_fd, int target_fd) {
         return;
     }
     full->last_active = time(NULL);
+    /* 建連時刻與 last_active 同源：此刻兩者必然相等，之後 created_at 不再變。 */
+    full->created_at = full->last_active;
     full->last_progress = 0;
     full->total_bytes = 0;
     full->sampled_bytes = 0;
