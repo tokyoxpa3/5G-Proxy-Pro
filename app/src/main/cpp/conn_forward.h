@@ -83,10 +83,74 @@ int conn_forward_eof_reap(time_t now, time_t eof_since, time_t last_progress, ti
 #define CONN_STALL_SEC 30
 #define CONN_STALL_MIN_BYTES (1024ULL * 1024ULL)
 
-/* 回 1 表示出口已停滯、應回收該連線。純函式，無 socket / epoll 依賴。 */
+/* ================= 低速出口停滯（low-rate stall）判定 =================
+ *
+ * 為什麼需要第二組門檻（2026-12-09）：上面那組是為「剛才還在做高速下載」
+ * 設計的（1MB/5s ≈ 200KB/s）。**影片串流正好被它排除**——1080P 只需
+ * 約 60KB/s，5 秒窗口只有約 300KB，永遠達不到 1MB，於是
+ * conn_stall_expired() 連評估都不會評估，卡住的串流只能等
+ * IDLE_TIMEOUT_SEC(300s) 才回收。使用者看到的「取流很慢、一直轉圈」就是
+ * 這 300 秒。
+ *
+ * 實機證據（2026-12-08/09）：單條 flow 在蜂巢路徑上會獨立黑洞 4~20 秒
+ * （同一時刻其他 flow 完全正常），而 app 的健康檢查看的是「總流量」，
+ * 因此永遠不會發現。
+ *
+ * 這組門檻用 2 秒窗口 + 4 秒無進展：對「穩定在收資料、突然完全停住」的
+ * 中低速連線生效，偵測延遲 4~6 秒（掃描每 2 秒一次）。誤殺風險由
+ * 「2 秒窗口內必須有 >=32KB 實際進展」把關——HTTP keep-alive、SSE、
+ * 長輪詢、遊戲心跳都達不到，只有真的在搬資料的連線才會被判定。
+ * 真被誤殺時客戶端下一個 Range 請求就會補回來，代價遠小於卡 300 秒。
+ */
+#define CONN_STALL_LOWRATE_SEC        4
+#define CONN_STALL_LOWRATE_MIN_BYTES  (32ULL * 1024ULL)
+
+/* ================= 速率崩塌（rate collapse）判定 =================
+ *
+ * 為什麼還需要第三條規則（2026-12-09 實測）：
+ * 有一類連線**兩邊都躲過**——
+ *   - 它每 50 秒只擠出 5~6 KB，2 秒窗口永遠達不到 32KB ⇒ 低速規則的門檻不過，
+ *     conn_stall_expired() 直接 return 0；
+ *   - 它每 50 秒就擠一次，把 IDLE_TIMEOUT_SEC(300s) 的閒置計時器反覆重置。
+ * 結果：**只要一條連線每 5 分鐘內擠出幾 KB，它就能永久存活**。
+ * 實測 `2001:ee0:2801:bd:fff0::1` 存活一小時、累計停滯 1463 秒、只搬了 175 KB
+ * （約 120 B/s），NR 端看到的就是「這條連線卡了 48~65 秒、恢復、又卡」。
+ *
+ * 判法：拿它**自己的歷史峰值**當基準，而不是固定的絕對值。曾經跑到
+ * >= 128KB/2s（≈64KB/s）代表它有真實資料需求，之後掉到峰值的 1/8 以下
+ * 且已經 8 秒沒有進展 ⇒ 出口不是「慢」而是「近乎死」。
+ *
+ * 峰值有 TTL：太久以前的峰值不代表現在的期待（避免把「曾經下載過大檔、
+ * 之後正常閒置」的連線誤殺）。TTL 取 120 秒，大於實測的 50~65 秒滴流週期，
+ * 又遠小於 IDLE_TIMEOUT。
+ *
+ * ⚠️ 同樣必須搭配 `t2c_len == 0`：客戶端自己沒在讀時 last_progress 也會停，
+ * 那是 backpressure 不是出口故障。
+ */
+#define CONN_STALL_COLLAPSE_SEC         8
+#define CONN_STALL_COLLAPSE_PEAK_BYTES  (128ULL * 1024ULL)
+#define CONN_STALL_PEAK_TTL_SEC         120
+#define CONN_STALL_COLLAPSE_DIVISOR     8
+
+/* 回 1 表示出口已停滯、應回收該連線。純函式，無 socket / epoll 依賴。
+ * window_bytes 是「呼叫端掃描間隔內的增量」——高速規則傳 5 秒窗口，
+ * 低速規則傳 2 秒窗口，函式本身不假設間隔。 */
 int conn_stall_expired(time_t now, time_t last_progress,
                        uint64_t prev_window_bytes, int stall_sec,
                        uint64_t min_bytes);
+
+/* 回 1 表示「曾經很快、現在近乎死」，應回收該連線。純函式。
+ *
+ * 與 conn_stall_expired() 的分工：那支用**固定絕對門檻**判斷「剛才很快、現在停了」；
+ * 這支用**連線自己的歷史峰值**判斷「剛才很快、現在掉到極慢但仍在前進」——
+ * 後者是絕對門檻抓不到的（每次只擠幾 KB，永遠達不到 min_bytes）。
+ *
+ *   window_bytes 最近一個非零 2 秒窗口的增量（不是本窗口，本窗口可能是 0）
+ *   peak_bytes   最近 CONN_STALL_PEAK_TTL_SEC 秒內的最大窗口增量
+ *   peak_time    該峰值的時間戳；0 表示還沒有峰值
+ */
+int conn_stall_collapsed(time_t now, time_t last_progress,
+                         uint64_t window_bytes, uint64_t peak_bytes, time_t peak_time);
 
 /* ================= 關閉模式：FIN 還是 RST =================
  *

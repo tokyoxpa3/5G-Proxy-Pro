@@ -39,6 +39,10 @@ extern void release_java_socket(int fd);
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
+/* 每次改動 native 行為就更新這一行：它是「這支 .so 到底是哪個版本」的唯一
+ * 可信來源（dumpsys 的 versionCode 只代表磁碟上的 APK，不代表已載入的 .so）。 */
+#define NR_PROXY_BUILD_TAG "1.8.4 / udp-buf2M + nodelay-at-accept + rate-collapse"
+
 #define BUFFER_SIZE (64 * 1024)
 #define MAX_EVENTS 512
 #define WORKER_COUNT 4
@@ -105,6 +109,18 @@ typedef struct full_conn_t {
     uint64_t total_bytes;       /* 累計成功轉發位元組（單調遞增，僅本 worker 寫） */
     uint64_t sampled_bytes;     /* 上次 5 秒掃描時的 total_bytes */
     uint64_t prev_window_bytes; /* 上一個 5 秒窗口的增量（停滯判定的門檻來源） */
+    /* [低速停滯 2026-12-09] prev_window_bytes 配的是 1MB/5s（≈200KB/s）門檻，
+     * 影片串流（約 60KB/s）永遠達不到，因此那條規則對它完全不會啟動。
+     * 這裡另存一組 2 秒窗口，配 4 秒門檻，專門抓「穩定在收資料、突然停住」
+     * 的中低速連線。fast_window_bytes 刻意在「本窗口沒有位元組」時**不清零**：
+     * 它代表的是「停止之前那個窗口的速度」，正是判定所需的依據。 */
+    uint64_t fast_sampled_bytes;
+    uint64_t fast_window_bytes;
+    /* [速率崩塌 2026-12-09] 最近 CONN_STALL_PEAK_TTL_SEC 秒內單一 2 秒窗口的
+     * 最大增量。用它當「這條連線本來該有多快」的基準 —— 固定門檻抓不到
+     * 「每 50 秒只擠 5KB」的殭屍連線（見 conn_forward.h 的推導）。 */
+    uint64_t fast_peak_bytes;
+    time_t fast_peak_time;
     struct full_conn_t *next;
     struct full_conn_t *prev;
     int widx; // [H2 修復] 擁有此 conn 的 worker 索引（退休鏈路由該 worker 的鎖保護）
@@ -279,6 +295,67 @@ static void optimize_socket(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
 }
 
+/* [UDP 緩衝 2026-12-09] QUIC / 遊戲走這條路，突發丟包會直接被應用層當成壅塞。
+ *
+ * 為什麼一定要調：Android 的 net.core.rmem_default 只有 229376（實測這台是 229 KB），
+ * 而 net.core.rmem_max 是 8 MB —— 也就是說**預設值只用到上限的 1/35**。
+ * 229 KB 以 1200 B/datagram 算約 190 個封包：4K/高碼率 QUIC 一秒就兩千多包，
+ * 一次排程抖動或 burst 就會丟；遊戲的 UDP 心跳被丟掉，玩家看到的就是瞬移、
+ * 命中判定失效。
+ *
+ * 這裡只調 relay 的兩顆 UDP socket（local relay 與 5G 出口），不動 TCP ——
+ * TCP 的 3 MB 是為了高 BDP 吞吐，兩者目的不同不能共用同一個值。
+ * 值取 2 MB：足夠吸收 1 秒以上的突發，又不會把系統 udp_mem 吃爆
+ * （這台 udp_mem 上限約 2 GB，每個 session 兩顆 socket 各 2 MB 仍安全）。
+ * 核心會自動 clamp 到 rmem_max，設超過也不會出錯。
+ */
+#define UDP_SOCK_BUF_BYTES (2 * 1024 * 1024)
+
+static void optimize_udp_socket(int fd) {
+    if (fd < 0) return;
+    int sz = UDP_SOCK_BUF_BYTES;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+}
+
+/* [出口 keepalive 2026-12-09] 只對 target（蜂巢側）開啟，不對 client。
+ *
+ * 為什麼需要：蜂巢路徑黑洞時（電信端回收 flow / PDN 重綁 / 錨點遷移），
+ * target 端不會送 FIN 也不會送 RST，本端 kernel 只會指數退避重傳，預設
+ * tcp_retries2 要十幾分鐘才會把連線判死。在那之前 recv() 永遠不會回錯，
+ * 上層完全沒有事件可用 —— 這就是「沒斷線但極慢」的來源。
+ *
+ * 開 keepalive 之後：連線閒置 5 秒就送探測，連續 3 次（間隔 2 秒）沒回應
+ * ⇒ 約 5+2*3=11 秒 kernel 就會把連線標成 ETIMEDOUT，epoll 立刻回報
+ * EPOLLERR/EPOLLHUP，事件迴圈把這條收掉，客戶端重連即可。
+ *
+ * ⚠️ 不要用 TCP_USER_TIMEOUT 取代：它管的是「送出的資料多久沒被 ACK」，
+ * 而這裡的病徵是「收不到資料」，套上去不會有任何效果。
+ *
+ * 只對 target 開：client 那一側是本機 Wi-Fi/熱點，探測封包沒有意義，
+ * 而且每條連線每 5 秒一次會白白製造流量與喚醒。
+ */
+#ifndef TCP_KEEPIDLE
+#define TCP_KEEPIDLE 4
+#endif
+#ifndef TCP_KEEPINTVL
+#define TCP_KEEPINTVL 5
+#endif
+#ifndef TCP_KEEPCNT
+#define TCP_KEEPCNT 6
+#endif
+
+static void enable_target_keepalive(int fd) {
+    int on = 1;
+    int idle = 5;   /* 閒置幾秒開始探測 */
+    int intvl = 2;  /* 探測間隔 */
+    int cnt = 3;    /* 幾次沒回應就判死 */
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+
 // [修改] 鏈表操作現在必須在持有 list_lock 時調用
 static void list_add_locked(worker_t *w, full_conn_t *conn) {
     conn->next = w->conn_list_head;
@@ -443,6 +520,10 @@ static void* worker_loop_safe(void* arg) {
     full_conn_t *collected[MAX_EVENTS];
 
     time_t last_check_time = time(NULL);
+    /* [低速停滯 2026-12-09] 與 last_check_time（5 秒）分開：低速規則需要 2 秒
+     * 的解析度才追得上 4~20 秒的實際黑洞，但不能改動 5 秒窗口的語意（那組門檻
+     * 1MB/5s 是相對於 5 秒設計的）。 */
+    time_t last_fast_check = time(NULL);
 
     struct epoll_event stop_ev; stop_ev.events = EPOLLIN; stop_ev.data.u64 = 0;
     epoll_ctl(me->epoll_fd, EPOLL_CTL_ADD, g_shutdown_pipe[0], &stop_ev);
@@ -702,7 +783,10 @@ static void* worker_loop_safe(void* arg) {
                     // 半關閉的連線不適用停滯判定：client 已 FIN 代表請求已結束、
                     // 本來就不該再有下載流量；target 已 FIN 則走既有的 grace 回收。
                     // 排除這兩種情況可再降低誤殺機率。
+                    // t2c_len > 0 ⇒ 本端有 response 資料排隊等客戶端讀走，瓶頸在
+                    // 客戶端側（播放器緩衝已滿），出口沒死，不可回收。
                     if (!curr->client_eof && !curr->target_eof_since &&
+                        curr->t2c_len == 0 &&
                         conn_stall_expired(now, curr->last_progress, curr->prev_window_bytes,
                                            CONN_STALL_SEC, CONN_STALL_MIN_BYTES)) {
                         LOGI("stall: slot=%d 出口停滯 %llds（上個窗口 %llu bytes），只回收此連線",
@@ -745,6 +829,99 @@ static void* worker_loop_safe(void* arg) {
                      (long long)atomic_load(&g_st_abort_rst));
             }
 #endif
+        }
+
+        // 2b. [低速停滯 2026-12-09] 每 2 秒一次的快掃，只做低速停滯判定。
+        //
+        //     必須放在上面 5 秒區塊**外面**：上面那組門檻是 1MB/5s（≈200KB/s），
+        //     1080P 影片只要約 60KB/s，永遠達不到 ⇒ conn_stall_expired() 連評估
+        //     都不會評估，卡住的串流只能等 IDLE_TIMEOUT_SEC(300s)。使用者看到的
+        //     「取流很慢、一直轉圈」就是這 300 秒。
+        //
+        //     為什麼要獨立一個窗口：fast_window_bytes 在「本窗口沒有位元組」時
+        //     不清零，保留「停止之前那個窗口的速度」；5 秒那組的 sampled 語意
+        //     相反（每輪都覆寫），兩者不能共用，所以欄位也是分開的。
+        //
+        //     只回收這一條連線，不動其他健康連線：實測黑洞是**單 flow**級的
+        //     （同一時刻其他 flow 完全正常），一次全切會把正在連線中的遊戲／
+        //     語音一起打斷。
+        //
+        //     誤殺邊界：32KB/2s（≈16KB/s）這道門檻讓 keep-alive、SSE、長輪詢、
+        //     遊戲心跳全部過不了關，只有真的在搬資料的連線才會被判定。唯一已知
+        //     的誤殺是「高速下載剛好做完、連線留在池子裡閒置」——那條連線本來就
+        //     沒用，RST 掉之後客戶端下一個請求會自己重連，代價遠小於卡 300 秒。
+        //
+        //     ⚠️ 必須再排除「客戶端自己沒在讀」：播放器把緩衝區塞滿後會停止
+        //     read()，此時 last_progress 一樣會停住，但出口完全健康。判別方式
+        //     是 t2c_len —— 本端還有 response 資料排隊等客戶端讀走，代表瓶頸在
+        //     客戶端側，不是出口死。少了這條，看影片時會把正常的緩衝行為當成
+        //     黑洞，每 4 秒砍一次連線，比原本更糟。
+        if (now - last_fast_check >= 2) {
+            last_fast_check = now;
+            pthread_mutex_lock(&me->list_lock);
+            full_conn_t *fcurr = me->conn_list_head;
+            while (fcurr) {
+                full_conn_t *fnext = fcurr->next;
+                if (fcurr->magic == CONN_MAGIC && !fcurr->closed &&
+                    atomic_load(&fcurr->registered)) {
+                    uint64_t fdelta = fcurr->total_bytes - fcurr->fast_sampled_bytes;
+                    if (fdelta > 0) {
+                        fcurr->fast_window_bytes = fdelta;
+                        fcurr->fast_sampled_bytes = fcurr->total_bytes;
+                        // [速率崩塌] 峰值只在「比現有峰值大」或「舊峰值已過期」時
+                        // 更新。過期就重設，才不會拿幾分鐘前的速度去要求現在。
+                        if (fdelta >= fcurr->fast_peak_bytes ||
+                            now - fcurr->fast_peak_time > CONN_STALL_PEAK_TTL_SEC) {
+                            fcurr->fast_peak_bytes = fdelta;
+                            fcurr->fast_peak_time = now;
+                        }
+                    }
+                    // 半關閉的連線不適用（client 已 FIN 代表請求已結束；
+                    // target 已 FIN 則走既有的 grace 回收）。
+                    // t2c_len > 0 ⇒ 本端有資料排隊等客戶端讀，是客戶端側的
+                    // backpressure（播放器緩衝滿了），出口沒死，不可回收。
+                    int reap = 0;
+                    const char *why = NULL;
+                    if (!fcurr->client_eof && !fcurr->target_eof_since &&
+                        fcurr->t2c_len == 0) {
+                        if (conn_stall_expired(now, fcurr->last_progress,
+                                               fcurr->fast_window_bytes,
+                                               CONN_STALL_LOWRATE_SEC,
+                                               CONN_STALL_LOWRATE_MIN_BYTES)) {
+                            reap = 1;
+                            why = "low-rate";
+                        } else if (conn_stall_collapsed(now, fcurr->last_progress,
+                                                        fcurr->fast_window_bytes,
+                                                        fcurr->fast_peak_bytes,
+                                                        fcurr->fast_peak_time)) {
+                            // 曾經 >= 64KB/s、現在掉到峰值 1/8 以下且 8 秒沒進展。
+                            // 這種連線用絕對門檻抓不到（每次只擠幾 KB），用閒置逾時
+                            // 也抓不到（每次擠幾 KB 就重置計時器），只能靠峰值比對。
+                            reap = 1;
+                            why = "collapse";
+                        }
+                    }
+                    if (reap) {
+                        // 桶滿時整條跳過（不標 closed、不離鏈）：排空需要解鎖
+                        // 並呼叫 conn_unref，在鎖內做會與 JNI 互相等待。
+                        // 留給 5 秒那一輪處理，絕不能只離鏈不入桶 —— 那會洩漏 fd。
+                        if (garbage_count < MAX_EVENTS) {
+                            LOGI("stall(%s): slot=%d 出口停滯 %llds（2s 窗口 %llu / 峰值 %llu bytes），只回收此連線",
+                                 why, fcurr->slot, (long long)(now - fcurr->last_progress),
+                                 (unsigned long long)fcurr->fast_window_bytes,
+                                 (unsigned long long)fcurr->fast_peak_bytes);
+                            // 出口已死，佇列裡的資料永遠送不到 ⇒ RST 丟棄，
+                            // 不留 orphan 在蜂巢上重傳。客戶端會立刻用 Range 續傳。
+                            fcurr->abortive = 1;
+                            fcurr->closed = 1;
+                            list_remove_locked(me, fcurr);
+                            garbage_list[garbage_count++] = fcurr;
+                        }
+                    }
+                }
+                fcurr = fnext;
+            }
+            pthread_mutex_unlock(&me->list_lock);
         }
 
         // 3. 執行垃圾回收 (在鎖外，安全執行 JNI)
@@ -843,6 +1020,10 @@ static void handoff_to_worker(int client_fd, int target_fd) {
     full->total_bytes = 0;
     full->sampled_bytes = 0;
     full->prev_window_bytes = 0;
+    full->fast_sampled_bytes = 0;
+    full->fast_window_bytes = 0;
+    full->fast_peak_bytes = 0;
+    full->fast_peak_time = 0;
     full->closed = 0;
     full->abortive = 0; // [關閉模式] 槽位重用必須歸零，否則會沿用上一條連線的中斷標記
     full->client_eof = 0;
@@ -853,6 +1034,9 @@ static void handoff_to_worker(int client_fd, int target_fd) {
 
     set_nonblocking(client_fd); set_nonblocking(target_fd);
     optimize_socket(client_fd); optimize_socket(target_fd);
+    // [出口 keepalive 2026-12-09] 只對蜂巢側：讓 kernel 在 ~11 秒內把
+    // 黑洞的連線判死，而不是等十幾分鐘的重傳退避。
+    enable_target_keepalive(target_fd);
 
     full->client_events = EPOLLIN | EPOLLRDHUP;
     full->target_events = EPOLLIN | EPOLLRDHUP;
@@ -2085,6 +2269,7 @@ static void udp_start_session(int client_fd, int cmd) {
             bind(local_udp_fd, (struct sockaddr*)&a4, sizeof(a4));
         }
         u->local_udp_fd = local_udp_fd;
+        optimize_udp_socket(u->local_udp_fd);
 
         // [修正] 先建好 5G 出口 socket，再回覆成功。舊順序是「先送 REP=0x00 才建」，
         // 一旦建不起來（5G 掉了、Network 物件失效），客戶端已收到成功回覆，
@@ -2100,6 +2285,7 @@ static void udp_start_session(int client_fd, int cmd) {
             return;
         }
         u->remote_udp_fd = remote_udp_fd;
+        optimize_udp_socket(u->remote_udp_fd);
 
         // BND.ADDR 取控制連線的本地（伺服器端）位址，BND.PORT 取 local relay port
         struct sockaddr_storage local_ss; socklen_t local_len = sizeof(local_ss);
@@ -2145,6 +2331,7 @@ static void udp_start_session(int client_fd, int cmd) {
             return;
         }
         u->remote_udp_fd = remote_udp_fd;
+        optimize_udp_socket(u->remote_udp_fd);
         send_zero_reply(client_fd, 0x00);
     }
 
@@ -2640,6 +2827,11 @@ static void* listener_task(void* arg) {
     g_listener_count = 0;
     pthread_mutex_unlock(&g_listener_lock);
 
+    /* [建置標記] 讓「目前跑的到底是哪一版 .so」可以直接從 logcat 看出來。
+     * 換 APK 時 Android 不一定會殺掉舊行程，舊行程會繼續用已被替換掉的
+     * .so inode —— 光看 dumpsys 的 versionCode 會誤判成新版本在跑。 */
+    LOGI("native build: %s", NR_PROXY_BUILD_TAG);
+
     // 本機 loopback + 只綁 LAN 介面位址（Wi-Fi / 熱點 / USB 分享），
     // 絕不綁到行動網路。實際綁定由 reconcile 統一處理，之後每輪 poll 都會再對帳。
     reconcile_listeners(port);
@@ -2725,6 +2917,17 @@ static void* listener_task(void* arg) {
             for (;;) {
                 int cfd = accept(pfds[i].fd, NULL, NULL);
                 if (cfd < 0) break; // EAGAIN / 已關閉
+
+                // [握手延遲 2026-12-09] TCP_NODELAY 必須在**握手之前**設。
+                // optimize_socket() 是在 handoff_to_worker 才呼叫的，也就是握手
+                // 完成之後 —— 在那之前 Nagle 是開的。SOCKS5 握手是四次「一問一答
+                // 的極小封包」，只要對端有未 ACK 的資料，Nagle 就會把封包壓住等
+                // 延遲 ACK（典型 +40 ms）。連線越短命影響越大，遊戲換房／重連
+                // 全都是這種短命連線。
+                {
+                    int one = 1;
+                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                }
 
                 // [執行緒池] 放入握手池佇列；佇列滿（burst/攻擊）時丟棄連線，
                 // 小睡避免 accept 迴圈空轉，不再建立無上限的執行緒

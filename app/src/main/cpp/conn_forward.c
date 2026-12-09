@@ -63,8 +63,26 @@ int conn_stall_expired(time_t now, time_t last_progress,
     return (now - last_progress >= stall_sec) ? 1 : 0;
 }
 
-int conn_forward_should_rst(int abortive, int queued_bytes) {
-    /* 正常完成：資料已交給核心，讓它用 FIN 送完。
+int conn_stall_collapsed(time_t now, time_t last_progress,
+                         uint64_t window_bytes, uint64_t peak_bytes, time_t peak_time) {
+    /* 從未轉發過任何位元組：不屬於「崩塌」。 */
+    if (last_progress == 0) return 0;
+
+    /* 沒有可信的峰值：這條連線從來就沒快過，我們沒有資格說它「變慢」。
+     * 這一條同時也是防誤殺遊戲、心跳、長輪詢的關鍵 —— 它們的峰值本來就小。 */
+    if (peak_time == 0 || peak_bytes < CONN_STALL_COLLAPSE_PEAK_BYTES) return 0;
+
+    /* 峰值過期：太久以前的峰值不代表現在的期待。 */
+    if (now - peak_time > CONN_STALL_PEAK_TTL_SEC) return 0;
+
+    /* 還沒停夠久：可能只是正常的節奏起伏。 */
+    if (now - last_progress < CONN_STALL_COLLAPSE_SEC) return 0;
+
+    /* 現在的窗口仍在峰值的 1/8 以上 ⇒ 只是變慢，不是崩塌。 */
+    return (window_bytes < peak_bytes / CONN_STALL_COLLAPSE_DIVISOR) ? 1 : 0;
+}
+
+int conn_forward_should_rst(int abortive, int queued_bytes) {    /* 正常完成：資料已交給核心，讓它用 FIN 送完。
      * 這裡刻意不看 queued_bytes —— TIOCOUTQ 在蜂巢路徑上幾乎恆 > 0（只是
      * 還沒被 ACK），拿它當「該丟棄」的依據會讓正常連線全部變成 RST。 */
     if (!abortive) return 0;
