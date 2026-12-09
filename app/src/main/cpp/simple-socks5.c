@@ -41,7 +41,7 @@ extern void release_java_socket(int fd);
 
 /* 每次改動 native 行為就更新這一行：它是「這支 .so 到底是哪個版本」的唯一
  * 可信來源（dumpsys 的 versionCode 只代表磁碟上的 APK，不代表已載入的 .so）。 */
-#define NR_PROXY_BUILD_TAG "1.8.5 / udp-buf2M + nodelay-at-accept + rate-collapse + lowrate-grace"
+#define NR_PROXY_BUILD_TAG "1.8.6 / udp-buf2M + nodelay-at-accept + lowrate-grace + dl-window + clock-guard + baseline-starved"
 
 #define BUFFER_SIZE (64 * 1024)
 #define MAX_EVENTS 512
@@ -108,25 +108,40 @@ typedef struct full_conn_t {
     time_t created_at;
     time_t last_active;
     /* [出口停滯偵測] last_active 由「任何 epoll 事件」刷新（含對端可讀但無資料、
-     * 純事件喚醒），last_progress 只在「真的把位元組推給對端」時刷新。
-     * 電信端換出口後 epoll 可能完全安靜，兩者都不會動 —— 差別在於我們要的是
-     * 「有沒有實際進展」，而不是「有沒有被喚醒」。 */
+     * 純事件喚醒），last_progress 只在「真的把位元組推給對端」時刷新（**任一方向**，
+     * 供半關閉 grace 使用）。電信端換出口後 epoll 可能完全安靜，兩者都不會動 ——
+     * 差別在於我們要的是「有沒有實際進展」，而不是「有沒有被喚醒」。 */
     time_t last_progress;
-    uint64_t total_bytes;       /* 累計成功轉發位元組（單調遞增，僅本 worker 寫） */
-    uint64_t sampled_bytes;     /* 上次 5 秒掃描時的 total_bytes */
-    uint64_t prev_window_bytes; /* 上一個 5 秒窗口的增量（停滯判定的門檻來源） */
-    /* [低速停滯 2026-12-09] prev_window_bytes 配的是 1MB/5s（≈200KB/s）門檻，
+    /* [方向分離 2026-12-09] 停滯判定專用的下行時間軸：只在真的把位元組推給
+     * **客戶端**時刷新。理由見 conn_forward.h「窗口的方向語意」——
+     * 用 last_progress（任一方向）會讓一個 200 bytes 的客戶端心跳掩蓋
+     * 「下行已死」，那條連線就永遠不會被判定。 */
+    time_t last_dl_progress;
+    uint64_t dl_bytes;       /* 累計成功推給客戶端的位元組（單調遞增，僅本 worker 寫） */
+    uint64_t dl_sampled_bytes;     /* 上次 5 秒掃描時的 dl_bytes */
+    uint64_t dl_prev_window_bytes; /* 上一個 5 秒窗口的下行增量（停滯判定的門檻來源） */
+    /* [低速停滯 2026-12-09] dl_prev_window_bytes 配的是 1MB/5s（≈200KB/s）門檻，
      * 影片串流（約 60KB/s）永遠達不到，因此那條規則對它完全不會啟動。
      * 這裡另存一組 2 秒窗口，配 4 秒門檻，專門抓「穩定在收資料、突然停住」
-     * 的中低速連線。fast_window_bytes 刻意在「本窗口沒有位元組」時**不清零**：
+     * 的中低速連線。dl_fast_window_bytes 刻意在「本窗口沒有位元組」時**不清零**：
      * 它代表的是「停止之前那個窗口的速度」，正是判定所需的依據。 */
-    uint64_t fast_sampled_bytes;
-    uint64_t fast_window_bytes;
-    /* [速率崩塌 2026-12-09] 最近 CONN_STALL_PEAK_TTL_SEC 秒內單一 2 秒窗口的
-     * 最大增量。用它當「這條連線本來該有多快」的基準 —— 固定門檻抓不到
-     * 「每 50 秒只擠 5KB」的殭屍連線（見 conn_forward.h 的推導）。 */
-    uint64_t fast_peak_bytes;
-    time_t fast_peak_time;
+    uint64_t dl_fast_sampled_bytes;
+    uint64_t dl_fast_window_bytes;
+    /* [低碼率停滯 2026-12-09] 最近 CONN_STALL_STARVED_SAMPLES 個**非零** 2 秒
+     * 窗口的環形緩衝。基線 = 它們的平均，代表「這條連線本來穩定在收多少資料」。
+     *
+     * 取代舊的 peak + TTL 組合，原因見 conn_forward.h：
+     * 峰值門檻（64KB/s）讓低碼率串流永遠達不到，而 TTL 過期後又會被滴流
+     * 重設成幾 KB —— 兩個失效方向正好互相掩護。
+     *
+     * 只收非零窗口是刻意的：基線要回答的是「它在有資料的時候收多快」，
+     * 把 0 也算進去會讓「停了多久」汙染「本來多快」，靜默本身已經由
+     * CONN_STALL_STARVED_SEC 單獨負責。
+     * 用 uint32 存單一窗口增量：2 秒內 4GB 不可能發生。 */
+    uint32_t dl_win_ring[CONN_STALL_STARVED_SAMPLES];
+    uint32_t dl_win_idx;    /* 下一個寫入位置（同時是環滿時的最舊樣本） */
+    uint32_t dl_win_count;  /* 已填入的樣本數，上限 CONN_STALL_STARVED_SAMPLES */
+    uint64_t dl_win_sum;    /* 環內樣本總和，避免每輪重算 8 個元素 */
     struct full_conn_t *next;
     struct full_conn_t *prev;
     int widx; // [H2 修復] 擁有此 conn 的 worker 索引（退休鏈路由該 worker 的鎖保護）
@@ -362,6 +377,29 @@ static void enable_target_keepalive(int fd) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
 }
 
+/* [時鐘跳變 2026-12-09] 把一條連線的所有時間戳整體平移 delta。
+ * 只在偵測到 time(NULL) 跳躍時呼叫（見 conn_forward.h 的推導）。
+ *
+ * 為什麼是「平移」而不是「重新計算」：所有判定都只看相對差
+ * （now - last_progress、now - created_at…），把 now 與所有時間戳同時搬
+ * 同一個量，相對差不變 ⇒ 判定結果與跳變前完全一致，也不需要猜「這條
+ * 連線到底停了多久」。
+ *
+ * ⚠️ 值為 0 的欄位是哨兵（0 = 從未發生），不能平移：0 + delta 會變成
+ * 一個看起來合法的時間戳，把「從未轉發過」變成「很久以前轉發過」。
+ * 那正好會讓 conn_stall_expired 的第一道防線（last_progress == 0 → 不判定）
+ * 失效。 */
+static void conn_shift_times(full_conn_t *c, time_t delta) {
+    if (delta == 0) return;
+    if (c->last_active)      c->last_active += delta;
+    if (c->last_progress)    c->last_progress += delta;
+    if (c->last_dl_progress) c->last_dl_progress += delta;
+    if (c->created_at)       c->created_at += delta;
+    if (c->eof_since)        c->eof_since += delta;
+    if (c->target_eof_since) c->target_eof_since += delta;
+    /* dl_win_ring 只有位元組數、沒有時間戳，不需要平移。 */
+}
+
 // [修改] 鏈表操作現在必須在持有 list_lock 時調用
 static void list_add_locked(worker_t *w, full_conn_t *conn) {
     conn->next = w->conn_list_head;
@@ -530,6 +568,11 @@ static void* worker_loop_safe(void* arg) {
      * 的解析度才追得上 4~20 秒的實際黑洞，但不能改動 5 秒窗口的語意（那組門檻
      * 1MB/5s 是相對於 5 秒設計的）。 */
     time_t last_fast_check = time(NULL);
+    /* [時鐘跳變 2026-12-09] 上一輪迭代看到的 now。必須是**每條 worker 執行緒
+     * 各自的區域變數**（不能是 static，4 條 worker 會共用同一個基準而互相
+     * 誤判成跳變）。epoll_wait 的 2000 ms 逾時保證兩次迭代間隔遠小於
+     * CONN_CLOCK_JUMP_TOL_SEC，所以「間隔超標」等價於時鐘跳變。 */
+    time_t guard_now = last_fast_check;
 
     struct epoll_event stop_ev; stop_ev.events = EPOLLIN; stop_ev.data.u64 = 0;
     epoll_ctl(me->epoll_fd, EPOLL_CTL_ADD, g_shutdown_pipe[0], &stop_ev);
@@ -538,6 +581,25 @@ static void* worker_loop_safe(void* arg) {
         garbage_count = 0;
         int nfds = epoll_wait(me->epoll_fd, events, MAX_EVENTS, 2000); // 縮短 wait 時間增加反應速度
         time_t now = time(NULL);
+
+        // [時鐘跳變 2026-12-09] time(NULL) 是 CLOCK_REALTIME，對時或手動改時間
+        // 會讓它跳躍。往前跳一輪就把所有連線判成停滯並全部 RST；往回跳則讓
+        // now - last_check 變負數、掃描永久停擺。處置見 conn_shift_times。
+        long long jump = 0;
+        if (conn_clock_jump_delta(now, guard_now, CONN_CLOCK_JUMP_TOL_SEC, &jump)) {
+            pthread_mutex_lock(&me->list_lock);
+            for (full_conn_t *jc = me->conn_list_head; jc; jc = jc->next) {
+                if (jc->magic == CONN_MAGIC) conn_shift_times(jc, (time_t)jump);
+            }
+            pthread_mutex_unlock(&me->list_lock);
+            // 掃描節奏的基準也要跟著搬：否則往前跳會立刻觸發一輪掃描（無害但
+            // 會把兩個窗口的語意混在一起），往回跳會讓掃描停擺到時鐘追上為止。
+            last_check_time += (time_t)jump;
+            last_fast_check += (time_t)jump;
+            LOGE("clock jump %+llds：已平移本 worker 全部連線的時間戳，停滯判定不受影響",
+                 jump);
+        }
+        guard_now = now;
 
         // 1. 處理 I/O 事件
         for (int i = 0; i < nfds; i++) {
@@ -608,14 +670,20 @@ static void* worker_loop_safe(void* arg) {
                 if (full->t2c_len > 0) {
                     ssize_t sent = 0;
                     if (try_send(full->client_fd, full->t2c_buf, &full->t2c_len, &full->t2c_off, &sent) < 0) fatal_error = 1;
-                    if (sent > 0) { full->total_bytes += (uint64_t)sent; full->last_progress = now; }
+                    if (sent > 0) {
+                        full->dl_bytes += (uint64_t)sent;
+                        full->last_dl_progress = now;
+                        full->last_progress = now;
+                    }
                 }
                 // Buffer flushing (To Target)
                 if (full->c2t_len > 0) {
                     ssize_t sent = 0;
                     if (try_send(full->target_fd, full->c2t_buf, &full->c2t_len, &full->c2t_off, &sent) < 0) fatal_error = 1;
                     account_upload(sent, my_widx);
-                    if (sent > 0) { full->total_bytes += (uint64_t)sent; full->last_progress = now; }
+                    // 上行只刷新 last_progress（供半關閉 grace），不進 dl_bytes：
+                    // 一個 200 bytes 的 ACK 若能改寫下行窗口，停滯判定就會被騙。
+                    if (sent > 0) full->last_progress = now;
                 }
                 // Read from Client
                 if (!fatal_error && full->c2t_len == 0 && !full->client_eof) {
@@ -625,7 +693,7 @@ static void* worker_loop_safe(void* arg) {
                         ssize_t sent = 0;
                         if (try_send(full->target_fd, full->c2t_buf, &full->c2t_len, &full->c2t_off, &sent) < 0) fatal_error = 1;
                         account_upload(sent, my_widx);
-                        if (sent > 0) { full->total_bytes += (uint64_t)sent; full->last_progress = now; }
+                        if (sent > 0) full->last_progress = now;
                     } else if (r == 0) {
                         // 客戶端半關閉 (FIN): 停止讀取，但仍須把 target 的剩餘資料轉發回去
                         full->client_eof = 1;
@@ -640,7 +708,11 @@ static void* worker_loop_safe(void* arg) {
                         atomic_fetch_add(&g_rx_bytes[my_widx], (long long)r);
                         ssize_t sent = 0;
                         if (try_send(full->client_fd, full->t2c_buf, &full->t2c_len, &full->t2c_off, &sent) < 0) fatal_error = 1;
-                        if (sent > 0) { full->total_bytes += (uint64_t)sent; full->last_progress = now; }
+                        if (sent > 0) {
+                            full->dl_bytes += (uint64_t)sent;
+                            full->last_dl_progress = now;
+                            full->last_progress = now;
+                        }
                     } else if (r == 0) {
                         // [關閉模式] target 送 FIN：這是「伺服器把回應送完」的正常結束，
                         // 不是故障。誤判成 abortive 會讓同一條正常完成的連線被 RST，
@@ -785,7 +857,7 @@ static void* worker_loop_safe(void* arg) {
                 // 這裡只回收「這一條」，不動其他健康連線：換出口時不是所有連線
                 // 都同時死，一次全切會把正在連線中的遊戲／語音一起打斷。
                 if (curr->magic == CONN_MAGIC && !curr->closed && atomic_load(&curr->registered)) {
-                    uint64_t window = curr->total_bytes - curr->sampled_bytes;
+                    uint64_t window = curr->dl_bytes - curr->dl_sampled_bytes;
                     // 半關閉的連線不適用停滯判定：client 已 FIN 代表請求已結束、
                     // 本來就不該再有下載流量；target 已 FIN 則走既有的 grace 回收。
                     // 排除這兩種情況可再降低誤殺機率。
@@ -793,11 +865,11 @@ static void* worker_loop_safe(void* arg) {
                     // 客戶端側（播放器緩衝已滿），出口沒死，不可回收。
                     if (!curr->client_eof && !curr->target_eof_since &&
                         curr->t2c_len == 0 &&
-                        conn_stall_expired(now, curr->last_progress, curr->prev_window_bytes,
+                        conn_stall_expired(now, curr->last_dl_progress, curr->dl_prev_window_bytes,
                                            CONN_STALL_SEC, CONN_STALL_MIN_BYTES)) {
                         LOGI("stall: slot=%d 出口停滯 %llds（上個窗口 %llu bytes），只回收此連線",
-                             curr->slot, (long long)(now - curr->last_progress),
-                             (unsigned long long)curr->prev_window_bytes);
+                             curr->slot, (long long)(now - curr->last_dl_progress),
+                             (unsigned long long)curr->dl_prev_window_bytes);
                         // [關閉模式] 出口已死，佇列裡的資料永遠送不到 ⇒ 走 RST 丟棄，
                         // 不要留成 orphan 在蜂巢上重傳（這正是 1.8.0 要解的問題）。
                         curr->abortive = 1;
@@ -812,8 +884,8 @@ static void* worker_loop_safe(void* arg) {
                             garbage_list[garbage_count++] = curr;
                         }
                     } else {
-                        curr->prev_window_bytes = window;
-                        curr->sampled_bytes = curr->total_bytes;
+                        curr->dl_prev_window_bytes = window;
+                        curr->dl_sampled_bytes = curr->dl_bytes;
                     }
                 }
                 curr = next;
@@ -844,7 +916,7 @@ static void* worker_loop_safe(void* arg) {
         //     都不會評估，卡住的串流只能等 IDLE_TIMEOUT_SEC(300s)。使用者看到的
         //     「取流很慢、一直轉圈」就是這 300 秒。
         //
-        //     為什麼要獨立一個窗口：fast_window_bytes 在「本窗口沒有位元組」時
+        //     為什麼要獨立一個窗口：dl_fast_window_bytes 在「本窗口沒有位元組」時
         //     不清零，保留「停止之前那個窗口的速度」；5 秒那組的 sampled 語意
         //     相反（每輪都覆寫），兩者不能共用，所以欄位也是分開的。
         //
@@ -870,45 +942,59 @@ static void* worker_loop_safe(void* arg) {
                 full_conn_t *fnext = fcurr->next;
                 if (fcurr->magic == CONN_MAGIC && !fcurr->closed &&
                     atomic_load(&fcurr->registered)) {
-                    uint64_t fdelta = fcurr->total_bytes - fcurr->fast_sampled_bytes;
+                    uint64_t fdelta = fcurr->dl_bytes - fcurr->dl_fast_sampled_bytes;
                     if (fdelta > 0) {
-                        fcurr->fast_window_bytes = fdelta;
-                        fcurr->fast_sampled_bytes = fcurr->total_bytes;
-                        // [速率崩塌] 峰值只在「比現有峰值大」或「舊峰值已過期」時
-                        // 更新。過期就重設，才不會拿幾分鐘前的速度去要求現在。
-                        if (fdelta >= fcurr->fast_peak_bytes ||
-                            now - fcurr->fast_peak_time > CONN_STALL_PEAK_TTL_SEC) {
-                            fcurr->fast_peak_bytes = fdelta;
-                            fcurr->fast_peak_time = now;
+                        fcurr->dl_fast_window_bytes = fdelta;
+                        fcurr->dl_fast_sampled_bytes = fcurr->dl_bytes;
+                        // [低碼率停滯] 把這個**非零**窗口推進基線環形緩衝。
+                        // 環滿時先扣掉即將被覆蓋的最舊樣本，dl_win_sum 永遠
+                        // 等於環內樣本之和，不必每輪重算 8 個元素。
+                        uint32_t sample = (fdelta > UINT32_MAX)
+                                          ? UINT32_MAX : (uint32_t)fdelta;
+                        if (fcurr->dl_win_count == CONN_STALL_STARVED_SAMPLES) {
+                            fcurr->dl_win_sum -= fcurr->dl_win_ring[fcurr->dl_win_idx];
+                        } else {
+                            fcurr->dl_win_count++;
                         }
+                        fcurr->dl_win_ring[fcurr->dl_win_idx] = sample;
+                        fcurr->dl_win_sum += sample;
+                        fcurr->dl_win_idx = (fcurr->dl_win_idx + 1) %
+                                            CONN_STALL_STARVED_SAMPLES;
                     }
                     // 半關閉的連線不適用（client 已 FIN 代表請求已結束；
                     // target 已 FIN 則走既有的 grace 回收）。
                     // t2c_len > 0 ⇒ 本端有資料排隊等客戶端讀，是客戶端側的
                     // backpressure（播放器緩衝滿了），出口沒死，不可回收。
+                    /* 基線 = 最近非零窗口的平均。dl_win_count == 0 表示這條
+                     * 連線從未搬過資料，基線為 0 ⇒ conn_stall_starved 直接
+                     * 判不成立（samples 不足）。 */
+                    uint64_t baseline = fcurr->dl_win_count
+                        ? (fcurr->dl_win_sum / fcurr->dl_win_count) : 0;
+
                     int reap = 0;
                     const char *why = NULL;
                     if (!fcurr->client_eof && !fcurr->target_eof_since &&
                         fcurr->t2c_len == 0) {
-                        /* 寬限期只套用在低速規則：崩塌規則需要「曾經很快」的
-                         * 歷史峰值，新連線本來就不會有峰值，不需要再擋一次。 */
+                        /* 寬限期只套用在低速規則：基線規則要求 6 個非零窗口
+                         * （≈12 秒）才承認「這條連線在串流」，本身已經涵蓋了
+                         * slow start 與首個回應的等待，不需要再擋一次。 */
                         if (!conn_in_grace_period(now, fcurr->created_at,
                                                   CONN_STALL_LOWRATE_GRACE_SEC) &&
-                            conn_stall_expired(now, fcurr->last_progress,
-                                               fcurr->fast_window_bytes,
+                            conn_stall_expired(now, fcurr->last_dl_progress,
+                                               fcurr->dl_fast_window_bytes,
                                                CONN_STALL_LOWRATE_SEC,
                                                CONN_STALL_LOWRATE_MIN_BYTES)) {
                             reap = 1;
                             why = "low-rate";
-                        } else if (conn_stall_collapsed(now, fcurr->last_progress,
-                                                        fcurr->fast_window_bytes,
-                                                        fcurr->fast_peak_bytes,
-                                                        fcurr->fast_peak_time)) {
-                            // 曾經 >= 64KB/s、現在掉到峰值 1/8 以下且 8 秒沒進展。
-                            // 這種連線用絕對門檻抓不到（每次只擠幾 KB），用閒置逾時
-                            // 也抓不到（每次擠幾 KB 就重置計時器），只能靠峰值比對。
+                        } else if (conn_stall_starved(now, fcurr->last_dl_progress,
+                                                      baseline,
+                                                      (int)fcurr->dl_win_count)) {
+                            // 本來穩定在收（基線 >= 2KB/s、至少 12 秒），現在
+                            // 靜默 20 秒。這條抓的是 16~128kbps 的真空帶：
+                            // 絕對門檻（32KB/2s）它們一輩子過不了，而「每 50 秒
+                            // 擠幾 KB」又會把 IDLE_TIMEOUT(300s) 反覆重置。
                             reap = 1;
-                            why = "collapse";
+                            why = "starved";
                         }
                     }
                     if (reap) {
@@ -916,10 +1002,11 @@ static void* worker_loop_safe(void* arg) {
                         // 並呼叫 conn_unref，在鎖內做會與 JNI 互相等待。
                         // 留給 5 秒那一輪處理，絕不能只離鏈不入桶 —— 那會洩漏 fd。
                         if (garbage_count < MAX_EVENTS) {
-                            LOGI("stall(%s): slot=%d 出口停滯 %llds（2s 窗口 %llu / 峰值 %llu bytes），只回收此連線",
-                                 why, fcurr->slot, (long long)(now - fcurr->last_progress),
-                                 (unsigned long long)fcurr->fast_window_bytes,
-                                 (unsigned long long)fcurr->fast_peak_bytes);
+                            LOGI("stall(%s): slot=%d 出口停滯 %llds（2s 窗口 %llu / 基線 %llu bytes，%u 樣本），只回收此連線",
+                                 why, fcurr->slot, (long long)(now - fcurr->last_dl_progress),
+                                 (unsigned long long)fcurr->dl_fast_window_bytes,
+                                 (unsigned long long)baseline,
+                                 (unsigned)fcurr->dl_win_count);
                             // 出口已死，佇列裡的資料永遠送不到 ⇒ RST 丟棄，
                             // 不留 orphan 在蜂巢上重傳。客戶端會立刻用 Range 續傳。
                             fcurr->abortive = 1;
@@ -1029,13 +1116,20 @@ static void handoff_to_worker(int client_fd, int target_fd) {
     /* 建連時刻與 last_active 同源：此刻兩者必然相等，之後 created_at 不再變。 */
     full->created_at = full->last_active;
     full->last_progress = 0;
-    full->total_bytes = 0;
-    full->sampled_bytes = 0;
-    full->prev_window_bytes = 0;
-    full->fast_sampled_bytes = 0;
-    full->fast_window_bytes = 0;
-    full->fast_peak_bytes = 0;
-    full->fast_peak_time = 0;
+    /* [方向分離] 下行時間軸必須歸零：槽位重用時沿用上一條連線的
+     * last_dl_progress 會讓新連線一開始就被算成「停滯了 N 秒」。 */
+    full->last_dl_progress = 0;
+    full->dl_bytes = 0;
+    full->dl_sampled_bytes = 0;
+    full->dl_prev_window_bytes = 0;
+    full->dl_fast_sampled_bytes = 0;
+    full->dl_fast_window_bytes = 0;
+    /* [低碼率停滯] 槽位重用必須清空基線：沿用上一條連線的樣本會讓新連線
+     * 一出生就被算成「本來穩定在收資料」，20 秒後被誤殺。 */
+    memset(full->dl_win_ring, 0, sizeof(full->dl_win_ring));
+    full->dl_win_idx = 0;
+    full->dl_win_count = 0;
+    full->dl_win_sum = 0;
     full->closed = 0;
     full->abortive = 0; // [關閉模式] 槽位重用必須歸零，否則會沿用上一條連線的中斷標記
     full->client_eof = 0;
@@ -2050,6 +2144,7 @@ static void* udp_worker_loop(void* arg) {
     udp_conn_t *garbage[MAX_EVENTS];
     int garbage_count = 0;
     time_t last_check = time(NULL);
+    time_t guard_now = last_check; // [時鐘跳變] 每條 UDP worker 各自的基準
 
     struct epoll_event stop_ev; stop_ev.events = EPOLLIN; stop_ev.data.u64 = 0;
     epoll_ctl(me->epoll_fd, EPOLL_CTL_ADD, g_shutdown_pipe[0], &stop_ev);
@@ -2066,6 +2161,22 @@ static void* udp_worker_loop(void* arg) {
         garbage_count = 0;
         int nfds = epoll_wait(me->epoll_fd, events, MAX_EVENTS, 2000);
         time_t now = time(NULL);
+
+        // [時鐘跳變 2026-12-09] 同 TCP worker：UDP session 只有「閒置逾時」一條
+        // 回收路徑，往前跳一輪就會把全部 session 以「閒置超過 360 秒」為由回收。
+        long long jump = 0;
+        if (conn_clock_jump_delta(now, guard_now, CONN_CLOCK_JUMP_TOL_SEC, &jump)) {
+            pthread_mutex_lock(&me->list_lock);
+            for (udp_conn_t *jc = me->conn_list_head; jc; jc = jc->next) {
+                if (jc->magic != UDP_CONN_MAGIC) continue;
+                if (jc->last_active) jc->last_active += (time_t)jump;
+                if (jc->created)     jc->created += (time_t)jump;
+            }
+            pthread_mutex_unlock(&me->list_lock);
+            last_check += (time_t)jump;
+            LOGE("clock jump %+llds：已平移本 UDP worker 全部 session 的時間戳", jump);
+        }
+        guard_now = now;
 
         for (int i = 0; i < nfds; i++) {
             if (events[i].data.u64 == 0) goto exit_udp_worker; // shutdown pipe

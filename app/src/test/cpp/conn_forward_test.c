@@ -176,47 +176,55 @@ static void test_stall_expired(void) {
     CHECK(conn_stall_expired(1000, 990, 120ULL * 1024ULL, 30, HIGH) == 0);
 }
 
-/* [速率崩塌] 峰值比對，專門抓「每 50 秒只擠 5KB」的殭屍連線。
+/* [低碼率停滯] 基線比對，專門抓 16~128kbps 這段真空帶。
  *
- * 實測案例（2026-12-09）：`2001:ee0:2801:bd:fff0::1` 存活一小時、累計停滯
- * 1463 秒、只搬 175KB。它過不了 conn_stall_expired 的絕對門檻（窗口永遠
- * < 32KB），又靠「每 50 秒擠一次」把 IDLE_TIMEOUT(300s) 的計時器反覆重置。 */
-static void test_stall_collapsed(void) {
-    const uint64_t PEAK = 300ULL * 1024ULL;  /* 曾經 150KB/s */
-    const uint64_t TRICKLE = 6ULL * 1024ULL; /* 現在每個窗口只擠 6KB */
+ * 為什麼需要（2026-12-09）：低速規則要求「2 秒窗口 >= 32KB」（16KB/s），
+ * 96kbps 的音樂、語音通話、低碼率影片一輩子達不到 ⇒ 沒有任何規則會評估
+ * 它們，死掉只能等 IDLE_TIMEOUT_SEC(300s)。
+ *
+ * 為什麼用基線而不是峰值：峰值門檻 64KB/s 對低碼率串流永遠不成立，而峰值
+ * 的 TTL 過期後會被滴流重設成幾 KB —— 兩個失效方向正好互相掩護。
+ *
+ * 兩道防誤殺（樣本數 / 基線門檻）都要鎖住：任一失效，遊戲心跳與 SSE 會
+ * 在 20 秒後被整批重置。 */
+static void test_stall_starved(void) {
+    const time_t T = 1000000;
+    const uint64_t AUDIO = 24ULL * 1024ULL;  /* 12KB/s 的音訊：每 2 秒窗口 24KB */
+    const int ENOUGH = CONN_STALL_STARVED_MIN_SAMPLES;
 
-    /* 實測殭屍：峰值 300KB（70 秒前）、現在 6KB、已停 50 秒 → 判定 */
-    CHECK(conn_stall_collapsed(1050, 1000, TRICKLE, PEAK, 980) == 1);
+    /* 從未轉發（握手階段）→ 不判定 */
+    CHECK(conn_stall_starved(T, 0, AUDIO, ENOUGH) == 0);
 
-    /* 從未轉發 → 不判定 */
-    CHECK(conn_stall_collapsed(1050, 0, TRICKLE, PEAK, 980) == 0);
+    /* 樣本不足：還沒資格說「本來穩定在收」。
+     * 這道門檻把 keep-alive、長輪詢、單次大檔下載擋在外面。 */
+    CHECK(conn_stall_starved(T, T - 100, AUDIO, ENOUGH - 1) == 0);
+    CHECK(conn_stall_starved(T, T - 100, AUDIO, 0) == 0);
 
-    /* 從來沒快過（峰值 < 128KB）→ 不判定。這是保護遊戲心跳/SSE 的關鍵：
-     * 它們的峰值本來就小，不能拿「變慢」去砍它們。 */
-    CHECK(conn_stall_collapsed(1050, 1000, TRICKLE, 8ULL * 1024ULL, 980) == 0);
-    CHECK(conn_stall_collapsed(1050, 1000, TRICKLE,
-                               CONN_STALL_COLLAPSE_PEAK_BYTES - 1, 980) == 0);
+    /* 基線太低：遊戲心跳（幾百 bytes）、SSE 單事件（1~2KB）不能被砍 */
+    CHECK(conn_stall_starved(T, T - 100, 800, ENOUGH) == 0);
+    CHECK(conn_stall_starved(T, T - 100, 1536, ENOUGH) == 0);
+    /* 邊界：基線門檻用 >=（剛好 4KB 可以判定，少 1 byte 不行） */
+    CHECK(conn_stall_starved(T, T - 100, CONN_STALL_STARVED_MIN_BYTES, ENOUGH) == 1);
+    CHECK(conn_stall_starved(T, T - 100, CONN_STALL_STARVED_MIN_BYTES - 1, ENOUGH) == 0);
 
-    /* 峰值過期（> 120 秒）→ 不判定，避免拿很久以前的速度要求現在 */
-    CHECK(conn_stall_collapsed(1050, 1000, TRICKLE, PEAK, 900) == 0);
+    /* 靜默門檻：20 秒。邊界用 >=（剛好 20 秒判定，19 秒不判） */
+    CHECK(conn_stall_starved(T, T - (CONN_STALL_STARVED_SEC - 1), AUDIO, ENOUGH) == 0);
+    CHECK(conn_stall_starved(T, T - CONN_STALL_STARVED_SEC, AUDIO, ENOUGH) == 1);
 
-    /* peak_time == 0（還沒有峰值）→ 不判定 */
-    CHECK(conn_stall_collapsed(1050, 1000, TRICKLE, PEAK, 0) == 0);
+    /* 主場景：12KB/s 音訊穩定播放 12 秒後死掉，靜默 25 秒 → 判定。
+     * 這是舊版完全抓不到的形狀：2 秒窗口 24KB 過不了 32KB 的絕對門檻。 */
+    CHECK(conn_stall_starved(T, T - 25, AUDIO, ENOUGH) == 1);
 
-    /* 還沒停夠 8 秒 → 不判定（正常節奏起伏） */
-    CHECK(conn_stall_collapsed(1005, 1000, TRICKLE, PEAK, 980) == 0);
+    /* 舊版殭屍（每 50 秒擠 6KB）：基線 6KB 仍高於 4KB 門檻，靜默 50 秒 → 判定。
+     * 這種連線在舊版靠「每次滴流重置閒置計時器」可以存活一小時。 */
+    CHECK(conn_stall_starved(T, T - 50, 6ULL * 1024ULL, ENOUGH) == 1);
 
-    /* 仍在峰值的 1/8 以上（150KB）→ 只是變慢，不是崩塌 */
-    CHECK(conn_stall_collapsed(1050, 1000, PEAK / 2, PEAK, 980) == 0);
+    /* 大緩衝播放器暫停：連線健康但閒置。位元組層面與死掉無法區分，
+     * 20 秒後會被回收 —— 這是刻意的取捨（代價是重連一次，不是丟資料）。 */
+    CHECK(conn_stall_starved(T, T - 30, 300ULL * 1024ULL, ENOUGH) == 1);
 
-    /* 邊界：剛好等於 1/8 → 不判定（用 < 而非 <=）；少一個位元組 → 判定 */
-    CHECK(conn_stall_collapsed(1050, 1000, PEAK / CONN_STALL_COLLAPSE_DIVISOR, PEAK, 980) == 0);
-    CHECK(conn_stall_collapsed(1050, 1000,
-                               PEAK / CONN_STALL_COLLAPSE_DIVISOR - 1, PEAK, 980) == 1);
-
-    /* 完全停住但窗口還停在峰值（沒有任何非零窗口覆寫）→ 這支不判定，
-     * 交給 conn_stall_expired 的絕對門檻處理（分工，不是漏判） */
-    CHECK(conn_stall_collapsed(1050, 1000, PEAK, PEAK, 980) == 0);
+    /* 系統時鐘被往回調（now < last_progress）→ 差值為負，不得判定 */
+    CHECK(conn_stall_starved(T, T + 100, AUDIO, ENOUGH) == 0);
 }
 
 /* 新建連線的寬限期：讓低速規則跳過 slow start 與首個回應的等待期。
@@ -250,6 +258,55 @@ static void test_grace_period(void) {
     CHECK(conn_in_grace_period(T, T + 100, G) == 1);
 }
 
+/* [時鐘跳變 2026-12-09] time(NULL) 是 CLOCK_REALTIME，往前跳會讓所有連線
+ * 同時被算成「停滯幾千秒」而全部 RST；往回跳會讓 now - last_check 變負數、
+ * 掃描永久停擺。這支函式負責辨識跳變並給出帶正負號的平移量。 */
+static void test_clock_jump_delta(void) {
+    long long d = 0;
+    const time_t T = 1000000;
+    const int TOL = CONN_CLOCK_JUMP_TOL_SEC;
+
+    /* 沒有基準（worker 剛啟動）→ 不可能是跳變 */
+    CHECK(conn_clock_jump_delta(T, 0, TOL, &d) == 0);
+    CHECK(d == 0);
+    /* prev 為負數同樣視為「沒有基準」（時鐘被設到 1970 之前不該誤判） */
+    CHECK(conn_clock_jump_delta(T, -1, TOL, &d) == 0);
+    CHECK(d == 0);
+
+    /* 正常前進：兩次迭代間隔 1~2 秒，遠小於容忍值 */
+    CHECK(conn_clock_jump_delta(T, T, TOL, &d) == 0);
+    CHECK(conn_clock_jump_delta(T + 2, T, TOL, &d) == 0);
+    CHECK(d == 0);
+
+    /* 邊界：剛好等於容忍值不算跳變（用 <= 而非 <） */
+    CHECK(conn_clock_jump_delta(T + TOL, T, TOL, &d) == 0);
+    CHECK(conn_clock_jump_delta(T - TOL, T, TOL, &d) == 0);
+    CHECK(d == 0);
+
+    /* 往前跳：NTP 對時 / 使用者改時間。必須回報正平移量 */
+    CHECK(conn_clock_jump_delta(T + TOL + 1, T, TOL, &d) == 1);
+    CHECK(d == TOL + 1);
+    CHECK(conn_clock_jump_delta(T + 3600, T, TOL, &d) == 1);
+    CHECK(d == 3600);
+
+    /* 往回跳：同樣有害（掃描會停擺）。平移量必須保留負號 */
+    CHECK(conn_clock_jump_delta(T - TOL - 1, T, TOL, &d) == 1);
+    CHECK(d == -(TOL + 1));
+    CHECK(conn_clock_jump_delta(T - 3600, T, TOL, &d) == 1);
+    CHECK(d == -3600);
+
+    /* out_delta 可為 NULL：只問「有沒有跳」時不得崩潰 */
+    CHECK(conn_clock_jump_delta(T + 3600, T, TOL, NULL) == 1);
+    CHECK(conn_clock_jump_delta(T, T, TOL, NULL) == 0);
+
+    /* tol_sec <= 0：任何非零差距都算跳變（不啟用容忍） */
+    CHECK(conn_clock_jump_delta(T, T, 0, &d) == 0);
+    CHECK(conn_clock_jump_delta(T + 1, T, 0, &d) == 1);
+    CHECK(d == 1);
+    CHECK(conn_clock_jump_delta(T - 1, T, 0, &d) == 1);
+    CHECK(d == -1);
+}
+
 int main(void) {
     test_interest();
     test_interest_null_outputs();
@@ -257,8 +314,9 @@ int main(void) {
     test_eof_reap();
     test_should_rst();
     test_stall_expired();
-    test_stall_collapsed();
+    test_stall_starved();
     test_grace_period();
+    test_clock_jump_delta();
     if (g_failures == 0) {
         printf("conn_forward_test: ALL PASS\n");
         return 0;

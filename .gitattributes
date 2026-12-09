@@ -1,0 +1,4 @@
+# Shell 腳本一律 LF：Git Bash 下的 bash 遇到 CRLF 會以
+# `/usr/bin/env: 'bash\r': No such file or directory` 直接失敗。
+# 其他檔案維持 core.autocrlf 的預設行為（repo 記憶：blob 是 CRLF）。
+*.sh text eol=lf

@@ -63,23 +63,22 @@ int conn_stall_expired(time_t now, time_t last_progress,
     return (now - last_progress >= stall_sec) ? 1 : 0;
 }
 
-int conn_stall_collapsed(time_t now, time_t last_progress,
-                         uint64_t window_bytes, uint64_t peak_bytes, time_t peak_time) {
-    /* 從未轉發過任何位元組：不屬於「崩塌」。 */
+int conn_stall_starved(time_t now, time_t last_progress,
+                       uint64_t baseline_bytes, int samples) {
+    /* 從未轉發過任何位元組：連線剛建立或握手階段，不屬於「停滯」。 */
     if (last_progress == 0) return 0;
 
-    /* 沒有可信的峰值：這條連線從來就沒快過，我們沒有資格說它「變慢」。
-     * 這一條同時也是防誤殺遊戲、心跳、長輪詢的關鍵 —— 它們的峰值本來就小。 */
-    if (peak_time == 0 || peak_bytes < CONN_STALL_COLLAPSE_PEAK_BYTES) return 0;
+    /* 樣本不足：還沒有資格說「這條連線本來穩定在收資料」。
+     * 這道門檻同時把 keep-alive、長輪詢、單次下載擋在外面 ——
+     * 它們湊不到 6 個連續的非零窗口。 */
+    if (samples < CONN_STALL_STARVED_MIN_SAMPLES) return 0;
 
-    /* 峰值過期：太久以前的峰值不代表現在的期待。 */
-    if (now - peak_time > CONN_STALL_PEAK_TTL_SEC) return 0;
+    /* 基線太低：本來就是心跳/事件流，不是「有資料需求卻被卡住」。
+     * 遊戲心跳幾百 bytes、SSE 單事件 1~2KB，都落在這裡。 */
+    if (baseline_bytes < CONN_STALL_STARVED_MIN_BYTES) return 0;
 
-    /* 還沒停夠久：可能只是正常的節奏起伏。 */
-    if (now - last_progress < CONN_STALL_COLLAPSE_SEC) return 0;
-
-    /* 現在的窗口仍在峰值的 1/8 以上 ⇒ 只是變慢，不是崩塌。 */
-    return (window_bytes < peak_bytes / CONN_STALL_COLLAPSE_DIVISOR) ? 1 : 0;
+    /* 還沒停夠久：可能只是正常的節奏起伏（暫停、緩衝、切集）。 */
+    return (now - last_progress >= CONN_STALL_STARVED_SEC) ? 1 : 0;
 }
 
 int conn_in_grace_period(time_t now, time_t created_at, int grace_sec) {
@@ -93,6 +92,24 @@ int conn_in_grace_period(time_t now, time_t created_at, int grace_sec) {
     if (now < created_at) return 1;
 
     return (now - created_at < (time_t)grace_sec) ? 1 : 0;
+}
+
+int conn_clock_jump_delta(time_t raw, time_t prev, int tol_sec, long long *out_delta) {
+    /* 還沒有基準（worker 剛啟動、或呼叫端沒保存上一輪的 now）：
+     * 沒有可比對的東西，不可能是「跳變」。 */
+    if (out_delta) *out_delta = 0;
+    if (prev <= 0) return 0;
+
+    long long d = (long long)raw - (long long)prev;
+
+    /* 兩個方向同樣有害：往前跳會把全部連線判成停滯（全殺），
+     * 往回跳會讓 now - last_check 變負數（掃描永久停擺）。 */
+    long long mag = (d < 0) ? -d : d;
+    if (mag <= (long long)tol_sec) return 0;
+
+    /* 平移量必須保留正負號：呼叫端要拿它把時間戳搬回同一條時間軸上。 */
+    if (out_delta) *out_delta = d;
+    return 1;
 }
 
 int conn_forward_should_rst(int abortive, int queued_bytes) {    /* 正常完成：資料已交給核心，讓它用 FIN 送完。
