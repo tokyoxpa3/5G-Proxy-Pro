@@ -9,6 +9,20 @@
 #include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+/* [tcp_info 2026-12-10] `struct tcp_info` 只有 Android 端保證拿得到：
+ * bionic 的 <netinet/tcp.h> 內部就會 include <linux/tcp.h>。
+ *
+ * glibc 則兩邊都不是：Ubuntu 24.04（glibc 2.39，CI 用的）的 <netinet/tcp.h>
+ * 沒有 tcp_info，而自己 include <linux/tcp.h> 又會與它的 tcphdr／tcp_repair_*
+ * ／tcp_ca_state 重複定義；Debian 13（glibc 2.41）則已經把 tcp_info 放進
+ * <netinet/tcp.h>。兩個版本沒辦法用同一組 include 同時滿足。
+ *
+ * 因此 TCP_INFO 分流只在 Android 啟用；host 的 epoll 整合測試走「沒有證據」
+ * 那條路（valid=0 → 完全退回舊規則），分流邏輯本身由 conn_forward_test 的
+ * 純函式測試覆蓋。 */
+#if defined(__ANDROID__)
+#define NR_HAVE_TCP_INFO 1
+#endif
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -389,6 +403,11 @@ static void enable_target_keepalive(int fd) {
  * 絕不能把「讀不到」當成「沒問題」而放行回收，也不能當成「有問題」而亂砍。 */
 static void query_tcpinfo(int fd, conn_tcpinfo_t *out) {
     memset(out, 0, sizeof(*out));
+#ifndef NR_HAVE_TCP_INFO
+    /* 見檔頭：host（glibc）沒有可攜的 tcp_info。留下 valid=0，上層就完全
+     * 退回舊規則 —— 行為與 1.8.6 相同，不會因為讀不到而亂砍。 */
+    (void)fd;
+#else
     if (fd < 0) return;
     struct tcp_info ti;
     socklen_t len = sizeof(ti);
@@ -404,6 +423,7 @@ static void query_tcpinfo(int fd, conn_tcpinfo_t *out) {
     out->last_ack_ms = ti.tcpi_last_ack_recv;
     out->retrans     = ti.tcpi_total_retrans;
     out->rtt_us      = ti.tcpi_rtt;
+#endif
 }
 
 /* [時鐘跳變 2026-12-09] 把一條連線的所有時間戳整體平移 delta。
