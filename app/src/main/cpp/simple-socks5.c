@@ -16,6 +16,7 @@
 #include <android/log.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <time.h>
 
 #include "socks5_protocol.h"
@@ -41,7 +42,7 @@ extern void release_java_socket(int fd);
 
 /* 每次改動 native 行為就更新這一行：它是「這支 .so 到底是哪個版本」的唯一
  * 可信來源（dumpsys 的 versionCode 只代表磁碟上的 APK，不代表已載入的 .so）。 */
-#define NR_PROXY_BUILD_TAG "1.8.6 / udp-buf2M + nodelay-at-accept + lowrate-grace + dl-window + clock-guard + baseline-starved"
+#define NR_PROXY_BUILD_TAG "1.8.7 / udp-buf2M + nodelay-at-accept + lowrate-grace + dl-window + clock-guard + baseline-starved + tcpinfo-split"
 
 #define BUFFER_SIZE (64 * 1024)
 #define MAX_EVENTS 512
@@ -375,6 +376,34 @@ static void enable_target_keepalive(int fd) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+
+/* [tcp_info 分流 2026-12-10 / 1.8.7] 取 target socket 的 TCP 狀態，供
+ * conn_classify_stall() 分辨「路徑黑洞」與「對端沒送」。
+ *
+ * 為什麼用 target_fd 而不是 client_fd：client_fd 是手機與 PC 之間的 LAN 連線，
+ * 它永遠健康（PC 就在旁邊）；真正會斷的是「手機 → 目標伺服器」這條蜂巢路徑，
+ * 那正是 target_fd。
+ *
+ * 失敗（fd 已關、非 TCP、舊核心缺欄位）時只把 valid 留 0，讓上層退回舊規則 ——
+ * 絕不能把「讀不到」當成「沒問題」而放行回收，也不能當成「有問題」而亂砍。 */
+static void query_tcpinfo(int fd, conn_tcpinfo_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (fd < 0) return;
+    struct tcp_info ti;
+    socklen_t len = sizeof(ti);
+    memset(&ti, 0, sizeof(ti));
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0) return;
+    /* 舊核心回傳的 len 可能小於我們編譯期的結構大小：欄位若在 len 之外就
+     * 代表核心沒有填它，讀出來是 0，會被誤判成 PEER_IDLE。因此要求
+     * len 至少覆蓋到 notsent_bytes 才能標記 valid。 */
+    if (len < offsetof(struct tcp_info, tcpi_notsent_bytes) + sizeof(uint32_t)) return;
+    out->valid       = 1;
+    out->unacked     = ti.tcpi_unacked;
+    out->notsent     = ti.tcpi_notsent_bytes;
+    out->last_ack_ms = ti.tcpi_last_ack_recv;
+    out->retrans     = ti.tcpi_total_retrans;
+    out->rtt_us      = ti.tcpi_rtt;
 }
 
 /* [時鐘跳變 2026-12-09] 把一條連線的所有時間戳整體平移 delta。
@@ -864,24 +893,51 @@ static void* worker_loop_safe(void* arg) {
                     // t2c_len > 0 ⇒ 本端有 response 資料排隊等客戶端讀走，瓶頸在
                     // 客戶端側（播放器緩衝已滿），出口沒死，不可回收。
                     if (!curr->client_eof && !curr->target_eof_since &&
-                        curr->t2c_len == 0 &&
-                        conn_stall_expired(now, curr->last_dl_progress, curr->dl_prev_window_bytes,
-                                           CONN_STALL_SEC, CONN_STALL_MIN_BYTES)) {
-                        LOGI("stall: slot=%d 出口停滯 %llds（上個窗口 %llu bytes），只回收此連線",
-                             curr->slot, (long long)(now - curr->last_dl_progress),
-                             (unsigned long long)curr->dl_prev_window_bytes);
-                        // [關閉模式] 出口已死，佇列裡的資料永遠送不到 ⇒ 走 RST 丟棄，
-                        // 不要留成 orphan 在蜂巢上重傳（這正是 1.8.0 要解的問題）。
-                        curr->abortive = 1;
-                        curr->closed = 1;
-                        list_remove_locked(me, curr);
-                        if (garbage_count < MAX_EVENTS) garbage_list[garbage_count++] = curr;
-                        else {
-                            pthread_mutex_unlock(&me->list_lock);
-                            for (int g = 0; g < garbage_count; g++) conn_unref(garbage_list[g]);
-                            garbage_count = 0;
-                            pthread_mutex_lock(&me->list_lock);
-                            garbage_list[garbage_count++] = curr;
+                        curr->t2c_len == 0) {
+                        /* [tcp_info 分流 2026-12-10] 先問「有沒有證據」：
+                         *   BLACKHOLE → 有段在飛卻 3 秒收不到 ACK，直接砍，
+                         *               不必再等 30 秒。
+                         *   PEER_IDLE → 沒有任何東西在飛，這條高速下載其實
+                         *               已經做完、對端也沒在送，砍它只是逼
+                         *               客戶端重連一次（這正是舊版已知的誤殺）。
+                         *   UNKNOWN   → 沒有證據，走原本的 30 秒規則。 */
+                        conn_tcpinfo_t ti;
+                        query_tcpinfo(curr->target_fd, &ti);
+                        int cls = conn_classify_stall(&ti);
+                        int reap = 0;
+                        const char *why = NULL;
+                        if (cls == CONN_PROBE_BLACKHOLE) {
+                            reap = 1;
+                            why = "blackhole";
+                        } else if (cls == CONN_PROBE_UNKNOWN &&
+                                   conn_stall_expired(now, curr->last_dl_progress,
+                                                      curr->dl_prev_window_bytes,
+                                                      CONN_STALL_SEC, CONN_STALL_MIN_BYTES)) {
+                            reap = 1;
+                            why = "high-rate";
+                        }
+                        if (reap) {
+                            LOGI("stall(%s): slot=%d 出口停滯 %llds（上個窗口 %llu bytes）"
+                                 "tcp: unacked=%u notsent=%u lastack=%ums retrans=%u rtt=%uus，只回收此連線",
+                                 why, curr->slot, (long long)(now - curr->last_dl_progress),
+                                 (unsigned long long)curr->dl_prev_window_bytes,
+                                 ti.unacked, ti.notsent, ti.last_ack_ms, ti.retrans, ti.rtt_us);
+                            // [關閉模式] 出口已死，佇列裡的資料永遠送不到 ⇒ 走 RST 丟棄，
+                            // 不要留成 orphan 在蜂巢上重傳（這正是 1.8.0 要解的問題）。
+                            curr->abortive = 1;
+                            curr->closed = 1;
+                            list_remove_locked(me, curr);
+                            if (garbage_count < MAX_EVENTS) garbage_list[garbage_count++] = curr;
+                            else {
+                                pthread_mutex_unlock(&me->list_lock);
+                                for (int g = 0; g < garbage_count; g++) conn_unref(garbage_list[g]);
+                                garbage_count = 0;
+                                pthread_mutex_lock(&me->list_lock);
+                                garbage_list[garbage_count++] = curr;
+                            }
+                        } else {
+                            curr->dl_prev_window_bytes = window;
+                            curr->dl_sampled_bytes = curr->dl_bytes;
                         }
                     } else {
                         curr->dl_prev_window_bytes = window;
@@ -973,17 +1029,44 @@ static void* worker_loop_safe(void* arg) {
 
                     int reap = 0;
                     const char *why = NULL;
+                    conn_tcpinfo_t ti;
+                    memset(&ti, 0, sizeof(ti));
                     if (!fcurr->client_eof && !fcurr->target_eof_since &&
                         fcurr->t2c_len == 0) {
-                        /* 寬限期只套用在低速規則：基線規則要求 6 個非零窗口
-                         * （≈12 秒）才承認「這條連線在串流」，本身已經涵蓋了
-                         * slow start 與首個回應的等待，不需要再擋一次。 */
-                        if (!conn_in_grace_period(now, fcurr->created_at,
-                                                  CONN_STALL_LOWRATE_GRACE_SEC) &&
-                            conn_stall_expired(now, fcurr->last_dl_progress,
-                                               fcurr->dl_fast_window_bytes,
-                                               CONN_STALL_LOWRATE_SEC,
-                                               CONN_STALL_LOWRATE_MIN_BYTES)) {
+                        /* [tcp_info 分流 2026-12-10] 見 conn_forward.h。
+                         * 這一段是 65 次誤殺的現場：舊版只看「4 秒沒有位元組
+                         * 進來」就砍，分不出「路徑黑洞」與「對端還沒送」。
+                         *
+                         *   BLACKHOLE → 3 秒就砍（比 low-rate 的 4 秒更快），
+                         *               而且不必等 starved 的 20 秒。
+                         *   PEER_IDLE → 位元組都已被對端收下、路徑是通的，
+                         *               只是對方還沒送。**抑制 low-rate**，
+                         *               避免用一次 0.5~1.2 秒的重連去換一段
+                         *               本來會自己恢復的靜默。但仍保留 starved
+                         *               的 20 秒兜底 —— 20 秒靜默已超出任何
+                         *               播放器緩衝能吸收的範圍。
+                         *   UNKNOWN   → 沒有證據，兩條舊規則照舊。 */
+                        query_tcpinfo(fcurr->target_fd, &ti);
+                        int cls = conn_classify_stall(&ti);
+                        if (cls == CONN_PROBE_BLACKHOLE) {
+                            reap = 1;
+                            why = "blackhole";
+                        } else if (cls == CONN_PROBE_PEER_IDLE) {
+                            if (conn_stall_starved(now, fcurr->last_dl_progress,
+                                                   baseline,
+                                                   (int)fcurr->dl_win_count)) {
+                                reap = 1;
+                                why = "starved";
+                            }
+                        } else if (!conn_in_grace_period(now, fcurr->created_at,
+                                                         CONN_STALL_LOWRATE_GRACE_SEC) &&
+                                   conn_stall_expired(now, fcurr->last_dl_progress,
+                                                      fcurr->dl_fast_window_bytes,
+                                                      CONN_STALL_LOWRATE_SEC,
+                                                      CONN_STALL_LOWRATE_MIN_BYTES)) {
+                            /* 寬限期只套用在低速規則：基線規則要求 6 個非零窗口
+                             * （≈12 秒）才承認「這條連線在串流」，本身已經涵蓋了
+                             * slow start 與首個回應的等待，不需要再擋一次。 */
                             reap = 1;
                             why = "low-rate";
                         } else if (conn_stall_starved(now, fcurr->last_dl_progress,
@@ -1002,11 +1085,13 @@ static void* worker_loop_safe(void* arg) {
                         // 並呼叫 conn_unref，在鎖內做會與 JNI 互相等待。
                         // 留給 5 秒那一輪處理，絕不能只離鏈不入桶 —— 那會洩漏 fd。
                         if (garbage_count < MAX_EVENTS) {
-                            LOGI("stall(%s): slot=%d 出口停滯 %llds（2s 窗口 %llu / 基線 %llu bytes，%u 樣本），只回收此連線",
+                            LOGI("stall(%s): slot=%d 出口停滯 %llds（2s 窗口 %llu / 基線 %llu bytes，%u 樣本）"
+                                 "tcp: unacked=%u notsent=%u lastack=%ums retrans=%u rtt=%uus，只回收此連線",
                                  why, fcurr->slot, (long long)(now - fcurr->last_dl_progress),
                                  (unsigned long long)fcurr->dl_fast_window_bytes,
                                  (unsigned long long)baseline,
-                                 (unsigned)fcurr->dl_win_count);
+                                 (unsigned)fcurr->dl_win_count,
+                                 ti.unacked, ti.notsent, ti.last_ack_ms, ti.retrans, ti.rtt_us);
                             // 出口已死，佇列裡的資料永遠送不到 ⇒ RST 丟棄，
                             // 不留 orphan 在蜂巢上重傳。客戶端會立刻用 Range 續傳。
                             fcurr->abortive = 1;

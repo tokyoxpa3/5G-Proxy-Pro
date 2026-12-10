@@ -4,6 +4,7 @@
 #include "conn_forward.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static int g_failures = 0;
 
@@ -227,6 +228,66 @@ static void test_stall_starved(void) {
     CHECK(conn_stall_starved(T, T + 100, AUDIO, ENOUGH) == 0);
 }
 
+/* TCP_INFO 分流：把「路徑黑洞」與「對端沒送」分開（1.8.7）。
+ *
+ * 為什麼值得測：這支決定的兩端都是使用者直接感受到的
+ *   - 判錯成 PEER_IDLE：真黑洞的連線不會被砍，卡到 starved 的 20 秒甚至 300 秒；
+ *   - 判錯成 BLACKHOLE：健康的連線被砍，客戶端要重付 TCP+TLS+slow start
+ *     （RTT 240ms 的鏈路上約 0.5~1.2 秒），比不砍更慢。
+ * 三態的邊界（3 秒、unacked 0/1、notsent 0/1）全部鎖住。 */
+static void test_classify_stall(void) {
+    conn_tcpinfo_t ti;
+
+    /* 沒有證據：NULL 與 valid=0 都必須交回舊規則，不能表態 */
+    CHECK(conn_classify_stall(NULL) == CONN_PROBE_UNKNOWN);
+    memset(&ti, 0, sizeof(ti));
+    ti.unacked = 5;
+    ti.last_ack_ms = 99999;
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_UNKNOWN);
+
+    /* 真黑洞：有段在飛 + ACK 空窗 >= 3 秒 */
+    memset(&ti, 0, sizeof(ti));
+    ti.valid = 1;
+    ti.unacked = 1;
+    ti.last_ack_ms = CONN_BLACKHOLE_ACK_MS;
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_BLACKHOLE);
+    ti.unacked = 42;
+    ti.last_ack_ms = 11000;   /* 實測 low-rate 事件的靜默 4~11 秒落在這裡 */
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_BLACKHOLE);
+
+    /* 邊界：ACK 空窗剛好差 1ms → 還不能斷定 */
+    ti.last_ack_ms = CONN_BLACKHOLE_ACK_MS - 1;
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_UNKNOWN);
+
+    /* 有段在飛但 ACK 新鮮 → 正常傳輸中，不能砍 */
+    memset(&ti, 0, sizeof(ti));
+    ti.valid = 1;
+    ti.unacked = 8;
+    ti.last_ack_ms = 20;
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_UNKNOWN);
+
+    /* 對端沒送：沒有任何段在飛、送佇列也空 ⇒ 路徑是通的 */
+    memset(&ti, 0, sizeof(ti));
+    ti.valid = 1;
+    ti.last_ack_ms = 60000;   /* ACK 很久以前，但當時已經全部確認完 */
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_PEER_IDLE);
+
+    /* 還有位元組沒送出（送佇列非空）→ 不是「對端沒送」，是我們自己塞住，
+     * 交回舊規則（這種形狀通常是客戶端 backpressure，已由 t2c_len 排除）。 */
+    memset(&ti, 0, sizeof(ti));
+    ti.valid = 1;
+    ti.notsent = 4096;
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_UNKNOWN);
+
+    /* 兩個方向都非零（有段在飛 + 有東西沒送）但 ACK 新鮮 → UNKNOWN */
+    memset(&ti, 0, sizeof(ti));
+    ti.valid = 1;
+    ti.unacked = 3;
+    ti.notsent = 4096;
+    ti.last_ack_ms = 100;
+    CHECK(conn_classify_stall(&ti) == CONN_PROBE_UNKNOWN);
+}
+
 /* 新建連線的寬限期：讓低速規則跳過 slow start 與首個回應的等待期。
  *
  * 為什麼值得測：這道保護的失效方向是「安靜的」—— 少了它不會有任何錯誤，
@@ -315,6 +376,7 @@ int main(void) {
     test_should_rst();
     test_stall_expired();
     test_stall_starved();
+    test_classify_stall();
     test_grace_period();
     test_clock_jump_delta();
     if (g_failures == 0) {

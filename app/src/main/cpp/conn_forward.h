@@ -227,6 +227,61 @@ int conn_stall_expired(time_t now, time_t last_progress,
 int conn_stall_starved(time_t now, time_t last_progress,
                        uint64_t baseline_bytes, int samples);
 
+/* ================= 出口停滯的 TCP_INFO 分流（2026-12-10 / 1.8.7） =================
+ *
+ * 上面兩條規則（low-rate 4 秒、starved 20 秒）有一個共同的盲點：它們只看
+ * 「有沒有位元組進來」，分不出這兩件事 ——
+ *
+ *   (a) 有資料在飛、但收不到 ACK  → 路徑真的黑洞（NAT 重綁、錨點遷移、蜂巢掉包）
+ *   (b) 根本沒有資料在飛（對端沒送）→ 連線健康，只是對方在處理或暫時沒內容
+ *
+ * 對 (a) 我們該「更快砍」（現在要 4~20 秒）；對 (b) 我們不該砍 —— 砍了只換來
+ * 一次重連，而這條鏈路的 RTT 約 240ms，重連 = TCP 0.24s + TLS 0.24s +
+ * slow start ≈1.2s，**比等它自己恢復更慢**。實測 2 小時 15 分裡 65 次
+ * low-rate 回收、其中位數窗口 207KB/2s ≈ 1080P 碼率，正是打在影片上的。
+ *
+ * 分辨方法：對 target socket 取 `getsockopt(TCP_INFO)`。
+ *
+ *   unacked > 0 且 last_ack >= 3s  → 有段在飛卻 3 秒收不到任何 ACK ⇒ 真黑洞
+ *   unacked == 0 且 notsent == 0   → 沒有任何東西在飛 ⇒ 對端沒送，不因靜默回收
+ *   其餘（unacked > 0 但 ACK 新鮮、或欄位不可信）→ 沒有證據，交回舊規則
+ *
+ * 為什麼 3 秒：Linux 的 delayed ACK 上限 500ms，加上蜂巢 RTT 240ms 的抖動，
+ * 正常連線不會有 3 秒的 ACK 空窗。取 3 秒比現行 low-rate(4s) 更快，同時
+ * 遠大於任何正常的 ACK 延遲。
+ *
+ * ⚠️ 這支只回答「能不能確定」，不負責「該不該砍」：PEER_IDLE 仍然會落到
+ * starved(20s) 的兜底 —— 20 秒靜默已經超出任何播放器緩衝能吸收的範圍，
+ * 那時重連是唯一剩下的手段。
+ */
+
+/* tcp_info 的可攜快照。刻意不 include <linux/tcp.h>：本模組要在 host
+ * （MinGW / Linux gcc）直接編譯測試，欄位由呼叫端從真正的 struct tcp_info 填。 */
+typedef struct {
+    int      valid;       /* 0 = getsockopt 失敗／欄位不可信 ⇒ 只能用舊規則 */
+    uint32_t unacked;     /* tcpi_unacked：已送出、尚未被 ACK 的段數 */
+    uint32_t notsent;     /* tcpi_notsent_bytes：還在送佇列、尚未送出的位元組 */
+    uint32_t last_ack_ms; /* tcpi_last_ack_recv：距最後一次收到 ACK 的毫秒數 */
+    uint32_t retrans;     /* tcpi_total_retrans：累計重傳段數（只記錄，不參與判定） */
+    uint32_t rtt_us;      /* tcpi_rtt：平滑 RTT（微秒，只記錄） */
+} conn_tcpinfo_t;
+
+/* conn_classify_stall() 的三態結果。 */
+#define CONN_PROBE_UNKNOWN   0  /* 沒有 tcp_info 證據 → 交回舊規則 */
+#define CONN_PROBE_BLACKHOLE 1  /* 有資料在飛卻收不到 ACK → 立刻回收 */
+#define CONN_PROBE_PEER_IDLE 2  /* 沒有資料在飛 → 對端沒送，不因靜默回收 */
+
+/* ACK 空窗門檻（毫秒）：超過這個值還沒收到 ACK，且仍有未確認的段 ⇒ 真黑洞。 */
+#define CONN_BLACKHOLE_ACK_MS 3000
+
+/* 回傳 CONN_PROBE_*。純函式，無 socket 依賴。
+ *
+ * ti 為 NULL 或 ti->valid == 0 ⇒ CONN_PROBE_UNKNOWN（呼叫端沿用舊規則）。
+ * 順序很重要：先判 BLACKHOLE 再判 PEER_IDLE —— 有段在飛時 unacked > 0，
+ * 兩個條件不可能同時成立，但先判黑洞可讓「unacked>0 且 ACK 新鮮」明確落到
+ * UNKNOWN 而不是被誤認為 PEER_IDLE。 */
+int conn_classify_stall(const conn_tcpinfo_t *ti);
+
 /* 回 1 表示「連線還太新，低速停滯規則不該評估它」。純函式。
  *
  *   created_at  建連時刻（連線整個生命週期內不變；0 表示未知）

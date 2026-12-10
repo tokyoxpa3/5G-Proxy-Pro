@@ -81,6 +81,30 @@ int conn_stall_starved(time_t now, time_t last_progress,
     return (now - last_progress >= CONN_STALL_STARVED_SEC) ? 1 : 0;
 }
 
+int conn_classify_stall(const conn_tcpinfo_t *ti) {
+    /* 沒有證據就不表態：getsockopt 失敗（fd 已關、非 TCP）、或呼叫端標記
+     * 欄位不可信時，一律交回舊規則，絕不能因為「讀不到」而放行回收。 */
+    if (!ti || !ti->valid) return CONN_PROBE_UNKNOWN;
+
+    /* 有段在飛、卻超過 3 秒沒收到任何 ACK ⇒ 上行或下行至少一個方向斷了。
+     * 這是唯一能「比 low-rate 更快砍」的硬證據：low-rate 要等 4 秒靜默，
+     * 這裡 3 秒就能確定，而且與「對端有沒有在送」無關。 */
+    if (ti->unacked > 0 && ti->last_ack_ms >= CONN_BLACKHOLE_ACK_MS) {
+        return CONN_PROBE_BLACKHOLE;
+    }
+
+    /* 沒有任何段在飛、送佇列也空了 ⇒ 這條連線的位元組都已經被對端收下，
+     * 路徑是通的，只是對端還沒送下一批。此時的靜默是「對方在處理」，
+     * 不是「出口死了」；砍掉只會強迫客戶端重連（≈0.5~1.2 秒）。 */
+    if (ti->unacked == 0 && ti->notsent == 0) {
+        return CONN_PROBE_PEER_IDLE;
+    }
+
+    /* 其餘形狀（例如 unacked > 0 但 ACK 還新鮮、有段在飛且剛好卡在 3 秒邊界）
+     * 都不足以斷定，交回舊規則繼續觀察。 */
+    return CONN_PROBE_UNKNOWN;
+}
+
 int conn_in_grace_period(time_t now, time_t created_at, int grace_sec) {
     /* 沒啟用寬限，或建連時刻未知 ⇒ 不保護，維持舊行為。
      * created_at 沒被初始化時是 0，若這裡回 1 會讓所有連線永遠不被判定，
