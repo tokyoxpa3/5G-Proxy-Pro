@@ -56,7 +56,7 @@ extern void release_java_socket(int fd);
 
 /* 每次改動 native 行為就更新這一行：它是「這支 .so 到底是哪個版本」的唯一
  * 可信來源（dumpsys 的 versionCode 只代表磁碟上的 APK，不代表已載入的 .so）。 */
-#define NR_PROXY_BUILD_TAG "1.8.7 / udp-buf2M + nodelay-at-accept + lowrate-grace + dl-window + clock-guard + baseline-starved + tcpinfo-split"
+#define NR_PROXY_BUILD_TAG "1.8.8 / udp-buf2M + nodelay-at-accept + lowrate-grace + dl-window + clock-guard + baseline-starved + tcpinfo-split"
 
 #define BUFFER_SIZE (64 * 1024)
 #define MAX_EVENTS 512
