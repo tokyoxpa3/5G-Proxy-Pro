@@ -43,6 +43,9 @@ class DebugActivity : Activity() {
     private lateinit var copyDiagnosticsButton: Button
     private lateinit var udpVerboseCheck: CheckBox
     private lateinit var selfTestResultText: TextView
+    private lateinit var envResultContainer: LinearLayout
+    /** 使用者是否按過「檢查環境」。按過才在 onResume 自動複驗，避免一開 App 就多一段紅字。 */
+    private var envCheckShown = false
     private lateinit var trafficUploadValue: TextView
     private lateinit var trafficDownloadValue: TextView
     private lateinit var trafficUploadTotal: TextView
@@ -144,6 +147,9 @@ class DebugActivity : Activity() {
         super.onResume()
         ipRefreshHandler.removeCallbacks(ipRefreshRunnable)
         ipRefreshHandler.post(ipRefreshRunnable)
+        // 使用者剛從「去設定」回來：複驗一次，否則畫面上還是舊的紅字，
+        // 會讓人以為設定沒生效（實際上很多設定要按返回才寫入）。
+        if (envCheckShown) runEnvCheck()
     }
 
     override fun onPause() {
@@ -585,6 +591,57 @@ class DebugActivity : Activity() {
         }
         rootLayout.addView(trafficCard)
 
+        // 環境檢查 Card。
+        //
+        // 存在的理由：本 App 最常見的三種「不是 bug 的故障」——休眠被殺、連著 Wi-Fi 時
+        // 蜂巢被釋放、5G 智慧省電把射頻降回 4G —— 全部要使用者自己翻設定頁，
+        // 而且每家路徑都不一樣。與其寫一份三個月就過期的品牌教學，不如讓 App 自己
+        // 讀出這幾項狀態，能代做的代做、不能代做的給一個跳轉。
+        //
+        // 全部唯讀：這裡沒有任何一行會寫系統設定（原因見 EnvCheck 的註解）。
+        val envCard = createCard().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 24
+            }
+
+            addView(TextView(context).apply {
+                text = getString(R.string.env_check_title)
+                textSize = 18f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(0xFF212529.toInt())
+            })
+
+            addView(TextView(context).apply {
+                text = getString(R.string.env_check_hint)
+                textSize = 12f
+                setTextColor(0xFF868E96.toInt())
+                setPadding(0, 8, 0, 12)
+            })
+
+            addView(Button(context).apply {
+                text = getString(R.string.env_check_btn)
+                textSize = 14f
+                setTextColor(0xFF495057.toInt())
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    cornerRadius = 12f
+                    setStroke(2, 0xFF495057.toInt())
+                }
+                setPadding(0, 24, 0, 24)
+                setOnClickListener { runEnvCheck() }
+            })
+
+            envResultContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 8, 0, 0)
+            }
+            addView(envResultContainer)
+        }
+        rootLayout.addView(envCard)
+
         // Diagnostics Card（自我檢測 + 複製診斷報告）
         val diagCard = createCard().apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -950,6 +1007,95 @@ class DebugActivity : Activity() {
         }
     }
 
+    // ---- 環境檢查 ----------------------------------------------------
+
+    private fun runEnvCheck() {
+        envCheckShown = true
+        activityScope.launch {
+            val items = withContext(Dispatchers.IO) {
+                try {
+                    EnvCheck.run(this@DebugActivity)
+                } catch (e: Exception) {
+                    AppLog.e("EnvCheck", "run failed", e)
+                    emptyList()
+                }
+            }
+            renderEnvCheck(items)
+            if (items.isNotEmpty()) AppLog.i("EnvCheck", EnvCheck.summaryLine(items))
+        }
+    }
+
+    private fun renderEnvCheck(items: List<EnvCheck.Item>) {
+        if (!::envResultContainer.isInitialized) return
+        envResultContainer.removeAllViews()
+        for (item in items) {
+            val actionable = item.fix != EnvCheck.Fix.NONE
+            envResultContainer.addView(TextView(this).apply {
+                text = buildString {
+                    append(levelIcon(item.level))
+                    append(' ')
+                    append(item.title)
+                    append('\n')
+                    append(item.detail)
+                    if (actionable) {
+                        append('\n')
+                        append(getString(R.string.env_action_open))
+                    }
+                }
+                textSize = 13f
+                setTextColor(levelColor(item.level))
+                setPadding(0, 10, 0, 10)
+                if (actionable) {
+                    isClickable = true
+                    setOnClickListener { openFix(item.fix) }
+                }
+            })
+        }
+        // 把每一列的實際螢幕座標寫進日誌。
+        // 兩個用途：① 自動化測試可以直接讀座標去點，不必靠截圖目測；
+        // ② 使用者回報「點了去設定沒反應」時，這幾行能分辨是「沒點到」還是「跳轉失敗」
+        //    —— 這兩者的處置完全不同，而畫面本身分不出來。
+        envResultContainer.post {
+            for (i in 0 until envResultContainer.childCount) {
+                val row = envResultContainer.getChildAt(i)
+                val loc = IntArray(2)
+                row.getLocationOnScreen(loc)
+                AppLog.i(
+                    "EnvCheck",
+                    "row[$i] y=${loc[1]}..${loc[1] + row.height} " +
+                        "x=${loc[0]}..${loc[0] + row.width} clickable=${row.isClickable}"
+                )
+            }
+        }
+    }
+
+    private fun openFix(fix: EnvCheck.Fix) {
+        val ok = when (fix) {
+            EnvCheck.Fix.BATTERY -> SettingsDeepLink.batteryOptimization(this)
+            EnvCheck.Fix.AUTOSTART -> SettingsDeepLink.autoStart(this)
+            EnvCheck.Fix.DEVELOPER -> SettingsDeepLink.developerOptions(this)
+            EnvCheck.Fix.PRIVATE_DNS -> SettingsDeepLink.privateDns(this)
+            EnvCheck.Fix.NONE -> false
+        }
+        // 記下「有沒有跳成功」：這條路徑失敗時畫面完全沒變化，使用者只會覺得「點了沒用」，
+        // 而那是回報裡最難查的一種描述。
+        AppLog.i("EnvCheck", "openFix $fix -> $ok")
+    }
+
+    private fun levelIcon(level: EnvCheck.Level): String = when (level) {
+        EnvCheck.Level.PASS -> "✅"
+        EnvCheck.Level.WARN -> "⚠️"
+        EnvCheck.Level.FAIL -> "❌"
+        EnvCheck.Level.INFO -> "ℹ️"
+    }
+
+    private fun levelColor(level: EnvCheck.Level): Int = when (level) {
+        EnvCheck.Level.PASS -> 0xFF198754.toInt()
+        EnvCheck.Level.WARN -> 0xFFB35C00.toInt()
+        EnvCheck.Level.FAIL -> 0xFFDC3545.toInt()
+        EnvCheck.Level.INFO -> 0xFF6C757D.toInt()
+    }
+
     private fun copyDiagnostics() {
         val report = buildDiagnosticsReport()
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1034,6 +1180,15 @@ class DebugActivity : Activity() {
         // 「IP 顯示 Failed」的報告，一眼就能看出是哪一層掛掉、花了多久。
         Socks5ProxyService.instance?.currentProbeSummary()?.let {
             sb.append("EgressProbe: ").append(it).append("\n")
+        }
+
+        // 環境檢查摘要（一行原始值）。
+        // 回報「休眠後斷線」「連得上但沒資料」時，這一行就能排除三種最常見的設定問題：
+        // 白名單沒設、蜂巢被系統釋放、5G 被降級。刻意寫原始值不翻譯，方便比對。
+        try {
+            sb.append("EnvCheck: ").append(EnvCheck.summaryLine(EnvCheck.run(this))).append("\n")
+        } catch (e: Exception) {
+            sb.append("EnvCheck: unreadable (").append(e.javaClass.simpleName).append(")\n")
         }
 
         sb.append("NativeStats: ").append(NativeEngine.safeGetStats()).append("\n")

@@ -115,4 +115,32 @@ Also set this App\'s battery saver to \"No restrictions\".</string>
     <string name="traffic_upload_label">↑ UPLOAD</string>
     <string name="traffic_download_label">↓ DOWNLOAD</string>
     <string name="traffic_na">--</string>
+
+    <!-- Environment check (read-only) -->
+    <string name="env_check_title">🔍 Environment Check</string>
+    <string name="env_check_hint">Read-only. Nothing here changes your settings. Items marked 👉 open the right page; press back when done.</string>
+    <string name="env_check_btn">Check environment</string>
+    <string name="env_action_open">👉 Open settings</string>
+    <string name="env_item_battery">Battery optimization</string>
+    <string name="env_battery_ok">Unrestricted — the system will not kill the proxy in the background</string>
+    <string name="env_battery_warn">Restricted — the system may kill the proxy once the screen is off</string>
+    <string name="env_item_always_on">Mobile data always active</string>
+    <string name="env_always_on_ok">On — cellular stays attached while Wi-Fi is connected</string>
+    <string name="env_always_on_warn">Off — while Wi-Fi is connected the system may release cellular; the proxy can bind and complete a handshake, yet no data comes back</string>
+    <string name="env_always_on_na">Wi-Fi is not the default network right now, so this setting has no effect</string>
+    <string name="env_always_on_unknown">Not readable on this device (this setting does not exist here)</string>
+    <string name="env_item_5g_save">5G smart power saving</string>
+    <string name="env_5g_save_ok">Off — 5G will not be downgraded to 4G when idle</string>
+    <string name="env_5g_save_warn">On — when idle the radio drops to 4G, the interface and IP change, and the proxy has to rebuild</string>
+    <string name="env_5g_save_unknown">No such setting on this device</string>
+    <string name="env_item_egress">Cellular egress</string>
+    <string name="env_egress_ok">%1$s · %2$s · validated</string>
+    <string name="env_egress_warn">%1$s · %2$s · NOT validated (the system itself cannot reach the internet yet)</string>
+    <string name="env_egress_none">No usable cellular network (no SIM, no signal, or mobile data off)</string>
+    <string name="env_item_dns">Private DNS</string>
+    <string name="env_dns_ok">Off or opportunistic</string>
+    <string name="env_dns_warn">Strict (%1$s) — if this host cannot resolve on cellular, every lookup on the device fails</string>
+    <string name="env_item_service">Proxy service</string>
+    <string name="env_service_running">Running</string>
+    <string name="env_service_stopped">Not started</string>
 </resources>

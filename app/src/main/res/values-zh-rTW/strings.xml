@@ -111,4 +111,32 @@
     <string name="traffic_upload_label">↑ 上傳</string>
     <string name="traffic_download_label">↓ 下載</string>
     <string name="traffic_na">--</string>
+
+    <!-- 環境檢查（唯讀） -->
+    <string name="env_check_title">🔍 環境檢查</string>
+    <string name="env_check_hint">唯讀檢查，不會修改任何設定。標示 👉 的項目會跳到對應設定頁，看完按返回即可。</string>
+    <string name="env_check_btn">檢查目前環境</string>
+    <string name="env_action_open">👉 去設定</string>
+    <string name="env_item_battery">電池優化</string>
+    <string name="env_battery_ok">無限制 — 系統不會在背景把代理殺掉</string>
+    <string name="env_battery_warn">受限 — 螢幕關閉後系統可能把代理殺掉</string>
+    <string name="env_item_always_on">行動數據一律保持啟用</string>
+    <string name="env_always_on_ok">已開啟 — 連著 Wi-Fi 時蜂巢仍保持連線</string>
+    <string name="env_always_on_warn">關閉 — 連著 Wi-Fi 時系統可能釋放蜂巢；代理綁得到網路、握手也成功，但資料回不來</string>
+    <string name="env_always_on_na">目前不是 Wi-Fi 為預設網路，這一項暫不影響</string>
+    <string name="env_always_on_unknown">此機型讀不到（沒有這個設定）</string>
+    <string name="env_item_5g_save">5G 智慧省電</string>
+    <string name="env_5g_save_ok">已關閉 — 閒置時不會把 5G 降回 4G</string>
+    <string name="env_5g_save_warn">已開啟 — 閒置時射頻降到 4G，介面與 IP 會變，代理必須重建</string>
+    <string name="env_5g_save_unknown">此機型沒有這個設定</string>
+    <string name="env_item_egress">行動網路出口</string>
+    <string name="env_egress_ok">%1$s · %2$s · 已驗證可用</string>
+    <string name="env_egress_warn">%1$s · %2$s · 未通過驗證（系統自己也還連不出去）</string>
+    <string name="env_egress_none">沒有可用的行動網路（沒 SIM、沒訊號，或行動數據關閉）</string>
+    <string name="env_item_dns">私人 DNS</string>
+    <string name="env_dns_ok">關閉或機會性</string>
+    <string name="env_dns_warn">嚴格模式（%1$s）— 這個主機若在行動網路上解不開，整台機器的 DNS 都會失敗</string>
+    <string name="env_item_service">代理服務</string>
+    <string name="env_service_running">執行中</string>
+    <string name="env_service_stopped">未啟動</string>
 </resources>

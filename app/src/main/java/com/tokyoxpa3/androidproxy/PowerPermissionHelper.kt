@@ -1,6 +1,5 @@
 package com.tokyoxpa3.androidproxy
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -25,7 +24,11 @@ object PowerPermissionHelper {
             try {
                 val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:${context.packageName}")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    // 從 Activity 出發時不加 NEW_TASK：加了會把系統確認框開在另一個 task，
+                    // 使用者按返回是回到桌面而不是回到 App，看起來像「按了沒反應」。
+                    if (context !is android.app.Activity) {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
                 }
                 context.startActivity(intent)
             } catch (e: Exception) {
@@ -98,49 +101,9 @@ object PowerPermissionHelper {
     }
 
     private fun jumpToSettings(context: Context) {
-        val brand = Build.MANUFACTURER.lowercase()
-        val intent = Intent()
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-        try {
-            when {
-                brand.contains("xiaomi") || brand.contains("poco") -> {
-                    intent.component = ComponentName(
-                        "com.miui.securitycenter",
-                        "com.miui.powercenter.PowerSettingsInternalActivity"
-                    )
-                }
-                brand.contains("samsung") -> {
-                    intent.action = Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-                }
-                brand.contains("oppo") || brand.contains("realme") -> {
-                    intent.component = ComponentName(
-                        "com.coloros.safecenter",
-                        "com.coloros.safecenter.permission.startup.StartupAppListActivity"
-                    )
-                }
-                brand.contains("vivo") -> {
-                    intent.component = ComponentName(
-                        "com.vivo.permissionmanager",
-                        "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
-                    )
-                }
-                else -> {
-                    intent.action = Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-                }
-            }
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            try {
-                val fallbackIntent = Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)
-                fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallbackIntent)
-            } catch (e2: Exception) {
-                val lastResort = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                lastResort.data = Uri.fromParts("package", context.packageName, null)
-                lastResort.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(lastResort)
-            }
-        }
+        // 候選鏈集中在 SettingsDeepLink：原本這裡是一份 when(brand) 的品牌對照表，
+        // 遇到沒列到的機型就完全沒有出口。改成「依序試 + 保底」之後，
+        // 新機型只是往清單加一行，舊路徑失效也只會多試一次就落到 App 詳情頁。
+        SettingsDeepLink.batteryOptimization(context)
     }
 }
