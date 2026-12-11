@@ -348,6 +348,24 @@ class Socks5ProxyService : Service() {
         private const val MAX_STALLED_RESTARTS = 2
 
         /**
+         * 行動網路遺失後，隔多久重新向系統請求一次。
+         *
+         * [為什麼需要] `startMonitoring()` 只在啟動時呼叫一次，它發出的
+         * `requestNetwork()` 是一個「持續性請求」—— 系統會在服務存活期間替本 App
+         * 維持那條 PDN。但這份請求並非不可撤銷：廠商的省電機制、PDN 重建、
+         * 或系統把 App 冷凍再解凍，都可能讓請求失效而**不補發 onAvailable**。
+         *
+         * 失效之後的形狀很誤導人：服務停在 PAUSED 等一個永遠不會來的回呼，
+         * 代理看起來還開著、本機監聽也還在，但新連線全部出不去。而使用者只要
+         * 「打開 App」就會恢復 —— 因為主畫面每次刷新都會再發一次 requestNetwork，
+         * 把 PDN 重新掛回去。症狀於是變成「很容易沒網路，重進 App 又好了」。
+         *
+         * 60 秒是取捨：太短會在真的沒訊號時每分鐘空轉一次請求；太長則使用者
+         * 已經察覺斷線了。60 秒內一定涵蓋「螢幕關閉後系統收回 PDN」的時間尺度。
+         */
+        private const val NETWORK_REACQUIRE_AFTER_MS = 60_000L
+
+        /**
          * 一次健康檢查的總預算。
          *
          * 三個端點各自 3 秒連線 + 3 秒讀取，最壞會拖 18 秒 —— 比 15 秒的檢查週期
@@ -608,6 +626,9 @@ class Socks5ProxyService : Service() {
                         // 每次都寫會把 1500 行的緩衝沖掉，反而看不到真正的事件。
                         var lastHealthState: NetworkHealthStatus? = null
                         var lastRxBytes = NativeEngine.safeGetTrafficBytes()?.getOrNull(1) ?: 0L
+                        // 行動網路從什麼時候開始消失（0 = 目前正常）。用來判斷
+                        // 「等了太久、該重新向系統要一次」——見 NETWORK_REACQUIRE_AFTER_MS。
+                        var networkLostSinceMs = 0L
                         while (isProxyRunning) {
                             delay(15000)
                             if (!isProxyRunning) break
@@ -628,9 +649,37 @@ class Socks5ProxyService : Service() {
                             }
                             val currentNetwork = cellularNetwork
                             if (currentNetwork == null) {
+                                // [自癒] 等太久就重新請求一次。
+                                //
+                                // 正常情況下 onLost 之後系統會自己把 PDN 補回來並送
+                                // onAvailable，這裡只是乾等。但那份持續性請求有可能被
+                                // 撤銷而不補發回呼（廠商省電、PDN 重建、App 冷凍解凍），
+                                // 此時服務會永遠停在 PAUSED —— 使用者看到的就是「沒網路，
+                                // 開一下 App 又好了」，因為主畫面刷新時會再發一次請求。
+                                //
+                                // 重發走 startMonitoring()：它內部先 stopMonitoring()
+                                // 再 requestNetwork()，是幂等的，不會累積 callback。
+                                val nowMs = android.os.SystemClock.elapsedRealtime()
+                                if (networkLostSinceMs == 0L) networkLostSinceMs = nowMs
+                                val lostForMs = nowMs - networkLostSinceMs
+                                if (lostForMs >= NETWORK_REACQUIRE_AFTER_MS) {
+                                    // 重新計時：避免每輪（15 秒）都重發一次。
+                                    networkLostSinceMs = nowMs
+                                    AppLog.w(
+                                        TAG,
+                                        "行動網路已遺失 ${lostForMs / 1000}s 仍未恢復，重新向系統請求一次"
+                                    )
+                                    networkManager.startMonitoring(
+                                        onAvailable = { newNetwork -> handleNetworkChange(port, newNetwork) },
+                                        onLost = { handleNetworkChange(port, null) },
+                                        onLinkChanged = { handleLinkChanged() }
+                                    )
+                                }
                                 lastHealthCheck = "WAITING_NETWORK"
                                 continue
                             }
+                            // 拿到網路就清掉計時，下次真的斷線才重新起算。
+                            networkLostSinceMs = 0L
                             when (checkNetworkHealth(currentNetwork).also { health ->
                                 if (health != lastHealthState) {
                                     AppLog.w(
