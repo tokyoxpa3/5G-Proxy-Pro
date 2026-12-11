@@ -48,7 +48,8 @@ object EnvCheck {
         fiveGSave(context),
         cellularEgress(context),
         privateDns(context),
-        service(context)
+        service(context),
+        freeze(context)
     )
 
     /** 一行原始值，附在診斷報告裡 —— 回報問題時這一行就能排除一半的猜測。 */
@@ -231,6 +232,37 @@ object EnvCheck {
             title = c.getString(R.string.env_item_service),
             detail = c.getString(if (running) R.string.env_service_running else R.string.env_service_stopped),
             raw = "service=" + if (running) "running" else "stopped"
+        )
+    }
+
+    /**
+     * 行程有沒有被系統暫停過。
+     *
+     * 這一項是「螢幕關掉就沒網路、點亮又好了」的分界線，而且是本 App 唯一
+     * 能自己量出來的證據（見 [Socks5ProxyService.freezeCount]）：
+     *
+     *  - 有停擺 → App 根本沒被排程（廠商凍結／背景限制）。改網路設定、換 5G/4G
+     *    都不會有用，只能把 App 加進白名單，所以導向「自啟動／背景執行」。
+     *  - 沒停擺 → 節拍連續，代表問題在網路或熱點那一側，往其他項目看。
+     *
+     * 只統計本輪執行，重啟代理即歸零 —— 使用者要測的是「剛剛那段時間」。
+     */
+    private fun freeze(c: Context): Item {
+        val running = Socks5ProxyService.isServiceRunning
+        val count = Socks5ProxyService.freezeCount
+        val lastSec = Socks5ProxyService.lastFreezeMs / 1000
+        val (level, detail) = when {
+            !running -> Level.INFO to c.getString(R.string.env_freeze_na)
+            count == 0 -> Level.PASS to c.getString(R.string.env_freeze_ok)
+            else -> Level.WARN to c.getString(R.string.env_freeze_warn, count, lastSec)
+        }
+        return Item(
+            level = level,
+            title = c.getString(R.string.env_item_freeze),
+            detail = detail,
+            // 停擺是背景限制造成的，能給的唯一入口就是廠商的自啟動／背景執行管理頁
+            fix = if (running && count > 0) Fix.AUTOSTART else Fix.NONE,
+            raw = Socks5ProxyService.freezeSummary()
         )
     }
 

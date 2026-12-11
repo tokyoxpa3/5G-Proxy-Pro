@@ -1156,6 +1156,10 @@ class DebugActivity : Activity() {
         }
         sb.append("Status: ").append(statusName).append("\n")
         sb.append("Restarts: ").append(Socks5ProxyService.restartCount).append("\n")
+        // 行程停擺統計：count=0 代表代理執行期間節拍連續（App 一直有被排程）；
+        // count>0 代表被系統凍結過，那「螢幕關掉就沒網路」的責任在廠商背景限制，
+        // 不在網路、也不在本 App。回報時有這一行就不必再猜。
+        sb.append("Freeze: ").append(Socks5ProxyService.freezeSummary()).append("\n")
         Socks5ProxyService.lastHealthCheck?.let { sb.append("LastHealthCheck: ").append(it).append("\n") }
         // 健康探測失敗的「原因」：端點名稱 + 例外型別 + 耗時。只有 FAILED (3/3)
         // 分不出「三個端點都被地區封鎖」與「真的收不到位元組」（issue #8）。

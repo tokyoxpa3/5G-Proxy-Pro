@@ -120,11 +120,20 @@ object SettingsDeepLink {
                 comp("com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity")
             )
             brand.contains("vivo") || brand.contains("iqoo") -> {
+                // vivo／iQOO 的「凍結」是 Funtouch OS 自己做的，與 Doze 白名單無關：
+                // 光設「電池優化＝不限制」還不夠，必須另外允許「自啟動／背景執行」。
+                // 這幾頁在 Funtouch 15 上改名過，所以照舊用候選鏈，不要只賭一條。
                 candidates.add(
                     comp("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")
                 )
                 candidates.add(
                     comp("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")
+                )
+                candidates.add(
+                    comp("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")
+                )
+                candidates.add(
+                    comp("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.PurviewTabActivity")
                 )
             }
             brand.contains("samsung") -> candidates.add(

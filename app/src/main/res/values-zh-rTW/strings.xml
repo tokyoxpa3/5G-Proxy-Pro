@@ -139,4 +139,8 @@
     <string name="env_item_service">代理服務</string>
     <string name="env_service_running">執行中</string>
     <string name="env_service_stopped">未啟動</string>
+    <string name="env_item_freeze">背景執行（是否被系統暫停）</string>
+    <string name="env_freeze_ok">執行期間沒有被暫停</string>
+    <string name="env_freeze_warn">執行期間被系統暫停 %1$d 次（最長 %2$d 秒）— 這代表螢幕關閉或切到別的 App 後，代理根本沒在跑</string>
+    <string name="env_freeze_na">代理未執行，無法判斷</string>
 </resources>

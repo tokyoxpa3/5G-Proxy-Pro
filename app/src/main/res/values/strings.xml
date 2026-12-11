@@ -143,4 +143,8 @@ Also set this App\'s battery saver to \"No restrictions\".</string>
     <string name="env_item_service">Proxy service</string>
     <string name="env_service_running">Running</string>
     <string name="env_service_stopped">Not started</string>
+    <string name="env_item_freeze">Background execution (suspended by system)</string>
+    <string name="env_freeze_ok">Never suspended while running</string>
+    <string name="env_freeze_warn">Suspended %1$d time(s) while running (longest %2$d s) — the proxy was not scheduled at all after the screen turned off or you switched apps</string>
+    <string name="env_freeze_na">Proxy not running, cannot tell</string>
 </resources>

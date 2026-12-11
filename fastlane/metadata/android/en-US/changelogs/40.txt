@@ -1,0 +1,5 @@
+- New: the environment check now reports "Background execution (suspended by system)" — how many times, and for how long, the app was frozen while the proxy was running
+- Why it matters: "no internet when the screen goes off, back when it wakes" has three very different causes — the cellular network being released, the hotspot being switched off, or the app being frozen by the system. The first two are network problems; the third is an OEM background restriction. They look identical from the outside
+- How to read it: an orange warning means the app was not scheduled at all during that window. Changing network settings or 4G/5G will not help; the app must be whitelisted for autostart / high-power background. Green means the heartbeat never broke, so the problem is on the network or hotspot side
+- The diagnostic report now has a Freeze line (count, longest, total seconds), so reports no longer require guessing
+- Changed: vivo/iQOO "open settings" gained two more candidate entries, so a renamed Funtouch OS autostart page no longer falls through to the last resort

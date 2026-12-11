@@ -347,6 +347,54 @@ class Socks5ProxyService : Service() {
          */
         private const val MAX_STALLED_RESTARTS = 2
 
+        /** 健康檢查的固定節拍。抽成常數，讓「行程停擺」的偵測能算出預期值。 */
+        private const val HEALTH_TICK_MS = 15_000L
+
+        /**
+         * 節拍誤差超過這個值，就判定行程曾被系統暫停（凍結／背景限制）。
+         *
+         * 門檻刻意留很寬（20 秒）：GC、滿載、CPU 搶奪都可能讓協程晚個一兩秒才被排程，
+         * 那種延遲沒有意義，卻會讓每一次都變成誤報。真正要抓的是「螢幕關掉後被
+         * 凍住幾分鐘」那種等級的停擺 —— 門檻寬一點不會漏掉它。
+         */
+        private const val FREEZE_DETECT_MS = 20_000L
+
+        /**
+         * 本輪執行期間「行程被暫停」的統計（重啟代理即歸零）。
+         *
+         * [為什麼要量] 「螢幕關掉就沒網路、點亮又好了」有三種完全不同的成因：
+         * 行動網路被收回（服務停在 PAUSED）、熱點被系統關掉、以及**行程被凍結**
+         * （廠商背景限制，App 根本沒被排程）。前兩種改設定或自癒就有救，
+         * 第三種只能靠使用者把 App 加進白名單 —— 但外觀完全一樣。
+         *
+         * 健康檢查每 15 秒跑一次；若某次節拍實際花了 35 秒以上，代表那段時間
+         * 協程完全沒被排程，也就是「App 沒在跑」。這是現場唯一能分辨三者的證據。
+         */
+        @Volatile
+        var freezeCount: Int = 0
+            private set
+
+        /** 最近一次停擺持續多久（毫秒）。 */
+        @Volatile
+        var lastFreezeMs: Long = 0L
+            private set
+
+        /** 本輪累計停擺時間（毫秒）。 */
+        @Volatile
+        var totalFrozenMs: Long = 0L
+            private set
+
+        /** 使用者重新啟動代理時歸零：要量的是「剛剛那一段」，不是歷史總和。 */
+        fun resetFreezeStats() {
+            freezeCount = 0
+            lastFreezeMs = 0L
+            totalFrozenMs = 0L
+        }
+
+        /** 給環境檢查與診斷報告用的一行摘要。 */
+        fun freezeSummary(): String =
+            "freeze=count=$freezeCount last=${lastFreezeMs / 1000}s total=${totalFrozenMs / 1000}s"
+
         /**
          * 行動網路遺失後，隔多久重新向系統請求一次。
          *
@@ -487,6 +535,8 @@ class Socks5ProxyService : Service() {
             // （restartProxy 走的是內部路徑，不會經過這裡）
             restartCount = 0
             lastHealthCheck = null
+            // 停擺統計同理：使用者按「開始」代表他要重新觀察一段，舊的累計沒有意義
+            resetFreezeStats()
             startProxy(port)
         }
         return START_NOT_STICKY
@@ -630,8 +680,24 @@ class Socks5ProxyService : Service() {
                         // 「等了太久、該重新向系統要一次」——見 NETWORK_REACQUIRE_AFTER_MS。
                         var networkLostSinceMs = 0L
                         while (isProxyRunning) {
-                            delay(15000)
+                            // [停擺偵測] 協程被凍結時，delay() 不會縮短也不會報錯 ——
+                            // 解凍後它只是「晚了很多才被排程」。但 elapsedRealtime 是
+                            // 核心時鐘，凍結期間照樣前進，所以兩者相減就是「這段時間
+                            // App 根本沒在跑」的精確秒數。詳見 [freezeCount]。
+                            val tickStartMs = android.os.SystemClock.elapsedRealtime()
+                            delay(HEALTH_TICK_MS)
                             if (!isProxyRunning) break
+                            val tickElapsedMs = android.os.SystemClock.elapsedRealtime() - tickStartMs
+                            if (tickElapsedMs >= HEALTH_TICK_MS + FREEZE_DETECT_MS) {
+                                val frozenMs = tickElapsedMs - HEALTH_TICK_MS
+                                freezeCount++
+                                lastFreezeMs = frozenMs
+                                totalFrozenMs += frozenMs
+                                AppLog.w(
+                                    TAG,
+                                    "行程停擺 ${frozenMs / 1000}s（系統凍結／背景限制，不是網路問題）"
+                                )
+                            }
                             // [滿載誤判] 只要 target 端仍有位元組在進來，線路顯然是通的。
                             // 滿載時 generate_204 探測容易逾時；若照舊連續 3 次失敗就重建，
                             // 會把正在下載的連線整批切斷。改以實際流量為主要健康依據。
