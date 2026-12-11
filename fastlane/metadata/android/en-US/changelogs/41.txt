@@ -1,0 +1,5 @@
+- Fix: suspension stats no longer reset when you press Start. The previous version wiped the evidence of a 27-second freeze on every restart, so the report showed 0 and the real cause got ruled out
+- New: environment check now reports the client-facing interface. A hotspot is a SoftAp and gets no callback when the system turns it off, so the listener stays bound to a vanished address — everything looks fine locally, cellular is up, yet your PC cannot connect at all
+- New: when a suspension is detected, the app now shows the exact menu path for this device (vivo / Xiaomi / OPPO / Samsung) instead of only offering a button that cannot jump there
+- Diagnostics now include a LanBind line (bound addresses, live addresses, how long they have been missing)
+- Change: freeze stats are cumulative and include "how long ago", so you can tell whether whitelisting actually helped

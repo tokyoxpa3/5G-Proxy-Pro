@@ -1160,6 +1160,11 @@ class DebugActivity : Activity() {
         // count>0 代表被系統凍結過，那「螢幕關掉就沒網路」的責任在廠商背景限制，
         // 不在網路、也不在本 App。回報時有這一行就不必再猜。
         sb.append("Freeze: ").append(Socks5ProxyService.freezeSummary()).append("\n")
+        // 客戶端連線介面：熱點是 SoftAp，被關掉時不會送 onLost，listener 會留在
+        // 已消失的 IP 上 —— 這種情況 App 看起來完全正常，但外面連不進來。
+        if (Socks5ProxyService.isServiceRunning) {
+            sb.append("LanBind: ").append(Socks5ProxyService.instance?.lanBindSummary() ?: "unavailable").append("\n")
+        }
         Socks5ProxyService.lastHealthCheck?.let { sb.append("LastHealthCheck: ").append(it).append("\n") }
         // 健康探測失敗的「原因」：端點名稱 + 例外型別 + 耗時。只有 FAILED (3/3)
         // 分不出「三個端點都被地區封鎖」與「真的收不到位元組」（issue #8）。

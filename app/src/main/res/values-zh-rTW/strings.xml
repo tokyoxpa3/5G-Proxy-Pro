@@ -143,4 +143,12 @@
     <string name="env_freeze_ok">執行期間沒有被暫停</string>
     <string name="env_freeze_warn">執行期間被系統暫停 %1$d 次（最長 %2$d 秒）— 這代表螢幕關閉或切到別的 App 後，代理根本沒在跑</string>
     <string name="env_freeze_na">代理未執行，無法判斷</string>
+    <string name="env_item_lan">客戶端連線介面</string>
+    <string name="env_lan_ok">Wi-Fi／熱點介面正常</string>
+    <string name="env_lan_missing">介面已消失 %1$d 秒 — 熱點或 Wi-Fi 可能被系統關掉了，電腦會連不進來</string>
+    <string name="env_lan_na">代理未執行，無法判斷</string>
+    <string name="env_freeze_hint_vivo">手動：在設定頁上方搜尋「自啟動」→ 開啟本 App；再搜尋「高耗電」→ 允許本 App 背景執行。（「應用程式深度最佳化」是狀態顯示，不能改，也不用改）</string>
+    <string name="env_freeze_hint_xiaomi">手動：設定 → 應用程式 → 管理應用程式 → 本 App → 自啟動（並把省電策略設為「無限制」）。</string>
+    <string name="env_freeze_hint_oppo">手動：設定 → 電池 → 應用程式自啟動管理 → 允許本 App 背景執行。</string>
+    <string name="env_freeze_hint_samsung">手動：設定 → 電池與裝置維護 → 電池 → 背景用量限制 → 永不睡眠的應用程式 → 加入本 App。</string>
 </resources>

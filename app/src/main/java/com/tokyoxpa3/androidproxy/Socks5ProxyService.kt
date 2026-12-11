@@ -102,6 +102,32 @@ class Socks5ProxyService : Service() {
     @Volatile
     private var lanBindAddrs: Set<String>? = null
 
+    /**
+     * LAN 介面（Wi-Fi／熱點／USB）從什麼時候開始「全部消失」。
+     *
+     * 熱點（SoftAp）**不是** ConnectivityManager 的 Network —— 它沒有自己的
+     * NetworkAgent，所以被關掉時不會送 `onLost`，`refreshLanBindAddrs()` 也
+     * 因為「位址集合為空就刻意不動」而靜靜 return。結果：listener 仍綁在一個
+     * 已經不存在的 IP 上，本機一切正常、蜂巢也在、`Status: RUNNING`，
+     * 但客戶端（PC）完全連不進來 —— 使用者感受到的就是「斷網」。
+     *
+     * 這裡只做觀測與記錄，不動 listener（拆了會在 DHCP 空窗期誤傷）。
+     */
+    private var lanMissingSinceMs: Long = 0L
+
+    /** 給環境檢查／診斷報告用。 */
+    fun lanBindSummary(): String {
+        val bound = lanBindAddrs?.takeIf { it.isNotEmpty() }?.joinToString(",") ?: "none"
+        val live = collectLanBindAddresses().takeIf { it.isNotEmpty() }?.joinToString(",") ?: "none"
+        val missing = if (lanMissingSinceMs == 0L) "no" else
+            "yes(${(android.os.SystemClock.elapsedRealtime() - lanMissingSinceMs) / 1000}s)"
+        return "bound=$bound live=$live missing=$missing"
+    }
+
+    /** LAN 介面是否已消失超過門檻（給 UI 判斷要不要示警）。 */
+    fun lanMissingForMs(): Long =
+        if (lanMissingSinceMs == 0L) 0L else android.os.SystemClock.elapsedRealtime() - lanMissingSinceMs
+
     private val activeSockets = java.util.concurrent.ConcurrentHashMap<Int, Any>()
 
     // [FdAudit 降噪] 逐連線的 created/released 日誌只在 debug 版輸出；release 版只保留
@@ -379,21 +405,32 @@ class Socks5ProxyService : Service() {
         var lastFreezeMs: Long = 0L
             private set
 
-        /** 本輪累計停擺時間（毫秒）。 */
+        /** 累計停擺時間（毫秒）。 */
         @Volatile
         var totalFrozenMs: Long = 0L
             private set
 
-        /** 使用者重新啟動代理時歸零：要量的是「剛剛那一段」，不是歷史總和。 */
-        fun resetFreezeStats() {
-            freezeCount = 0
-            lastFreezeMs = 0L
-            totalFrozenMs = 0L
-        }
+        /**
+         * 最後一次停擺發生的時間點（`elapsedRealtime`，0 = 從未發生）。
+         *
+         * ⚠️ 這三個統計**刻意不在「開始代理」時歸零**（1.9.1 修正）。
+         * 1.9.0 原本會歸零，結果使用者重啟一次代理就把「剛才真的被凍結 27 秒」的
+         * 證據抹掉，產出的診斷報告顯示 `count=0`，於是完全排除了凍結這個方向。
+         * 停擺是歷史事實，不是「本輪狀態」；要判斷有沒有改善，看「距今多久」就夠。
+         */
+        @Volatile
+        var lastFreezeAtElapsedMs: Long = 0L
+            private set
 
         /** 給環境檢查與診斷報告用的一行摘要。 */
-        fun freezeSummary(): String =
-            "freeze=count=$freezeCount last=${lastFreezeMs / 1000}s total=${totalFrozenMs / 1000}s"
+        fun freezeSummary(): String {
+            val ago = if (lastFreezeAtElapsedMs == 0L) "never" else {
+                val d = (android.os.SystemClock.elapsedRealtime() - lastFreezeAtElapsedMs) / 1000
+                if (d < 60) "${d}s" else "${d / 60}m"
+            }
+            return "freeze=count=$freezeCount last=${lastFreezeMs / 1000}s " +
+                "total=${totalFrozenMs / 1000}s ago=$ago"
+        }
 
         /**
          * 行動網路遺失後，隔多久重新向系統請求一次。
@@ -535,8 +572,8 @@ class Socks5ProxyService : Service() {
             // （restartProxy 走的是內部路徑，不會經過這裡）
             restartCount = 0
             lastHealthCheck = null
-            // 停擺統計同理：使用者按「開始」代表他要重新觀察一段，舊的累計沒有意義
-            resetFreezeStats()
+            // [停擺統計] 刻意不歸零 —— 見 lastFreezeAtElapsedMs 的說明。
+            // 使用者重啟代理不代表「剛才沒被凍結過」，歸零只會讓證據消失。
             startProxy(port)
         }
         return START_NOT_STICKY
@@ -693,10 +730,32 @@ class Socks5ProxyService : Service() {
                                 freezeCount++
                                 lastFreezeMs = frozenMs
                                 totalFrozenMs += frozenMs
+                                lastFreezeAtElapsedMs = android.os.SystemClock.elapsedRealtime()
                                 AppLog.w(
                                     TAG,
                                     "行程停擺 ${frozenMs / 1000}s（系統凍結／背景限制，不是網路問題）"
                                 )
+                            }
+                            // [熱點消失偵測] 熱點是 SoftAp，不屬於 ConnectivityManager 的
+                            // Network，關閉時不會送 onLost。只觀測、不動 listener（見 lanMissingSinceMs）。
+                            val boundNow = lanBindAddrs
+                            if (boundNow != null && boundNow.isNotEmpty()) {
+                                val liveNow = collectLanBindAddresses().toSet()
+                                val allGone = liveNow.isEmpty() || boundNow.none { it in liveNow }
+                                if (allGone) {
+                                    if (lanMissingSinceMs == 0L) {
+                                        lanMissingSinceMs = android.os.SystemClock.elapsedRealtime()
+                                        AppLog.w(
+                                            TAG,
+                                            "LAN 介面全部消失（熱點／Wi-Fi 被系統關閉？）：" +
+                                                "綁定=${boundNow.joinToString()}，客戶端將無法連線"
+                                        )
+                                    }
+                                } else if (lanMissingSinceMs != 0L) {
+                                    val goneMs = android.os.SystemClock.elapsedRealtime() - lanMissingSinceMs
+                                    lanMissingSinceMs = 0L
+                                    AppLog.i(TAG, "LAN 介面恢復（消失 ${goneMs / 1000}s）：${liveNow.joinToString()}")
+                                }
                             }
                             // [滿載誤判] 只要 target 端仍有位元組在進來，線路顯然是通的。
                             // 滿載時 generate_204 探測容易逾時；若照舊連續 3 次失敗就重建，

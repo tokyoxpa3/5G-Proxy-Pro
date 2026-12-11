@@ -147,4 +147,12 @@ Also set this App\'s battery saver to \"No restrictions\".</string>
     <string name="env_freeze_ok">Never suspended while running</string>
     <string name="env_freeze_warn">Suspended %1$d time(s) while running (longest %2$d s) — the proxy was not scheduled at all after the screen turned off or you switched apps</string>
     <string name="env_freeze_na">Proxy not running, cannot tell</string>
+    <string name="env_item_lan">Client-facing interface</string>
+    <string name="env_lan_ok">Wi-Fi / hotspot interface is up</string>
+    <string name="env_lan_missing">Interface gone for %1$d s — the hotspot or Wi-Fi was probably turned off by the system, so your PC cannot connect</string>
+    <string name="env_lan_na">Proxy not running, cannot tell</string>
+    <string name="env_freeze_hint_vivo">Manual: search “autostart” at the top of Settings → enable this app; then search “high power” → allow this app to run in background. (“App deep optimization” is a status display, not a setting — you cannot and need not change it.)</string>
+    <string name="env_freeze_hint_xiaomi">Manual: Settings → Apps → Manage apps → this app → Autostart (and set battery saver to “No restrictions”).</string>
+    <string name="env_freeze_hint_oppo">Manual: Settings → Battery → App auto-launch → allow this app to run in background.</string>
+    <string name="env_freeze_hint_samsung">Manual: Settings → Battery and device care → Battery → Background usage limits → Never sleeping apps → add this app.</string>
 </resources>

@@ -3,6 +3,7 @@ package com.tokyoxpa3.androidproxy
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.provider.Settings
 
 /**
@@ -47,6 +48,7 @@ object EnvCheck {
         mobileDataAlwaysOn(context),
         fiveGSave(context),
         cellularEgress(context),
+        lanInterface(context),
         privateDns(context),
         service(context),
         freeze(context)
@@ -245,25 +247,76 @@ object EnvCheck {
      *    都不會有用，只能把 App 加進白名單，所以導向「自啟動／背景執行」。
      *  - 沒停擺 → 節拍連續，代表問題在網路或熱點那一側，往其他項目看。
      *
-     * 只統計本輪執行，重啟代理即歸零 —— 使用者要測的是「剛剛那段時間」。
+     * 統計是累計的，不隨「開始代理」歸零（1.9.1 起）；用「距今多久」判斷是否已改善。
      */
     private fun freeze(c: Context): Item {
         val running = Socks5ProxyService.isServiceRunning
         val count = Socks5ProxyService.freezeCount
         val lastSec = Socks5ProxyService.lastFreezeMs / 1000
-        val (level, detail) = when {
+        val (level, base) = when {
             !running -> Level.INFO to c.getString(R.string.env_freeze_na)
             count == 0 -> Level.PASS to c.getString(R.string.env_freeze_ok)
             else -> Level.WARN to c.getString(R.string.env_freeze_warn, count, lastSec)
         }
+        // 有停擺時附上「這台機器上實際要點哪裡」。深連結在 vivo 上實測全部 not found，
+        // 只能退回 App 詳情頁，所以文字指引才是真正能讓他動手的東西。
+        val hint = if (count > 0) brandHint(c) else null
         return Item(
             level = level,
             title = c.getString(R.string.env_item_freeze),
-            detail = detail,
+            detail = if (hint != null) "$base\n$hint" else base,
             // 停擺是背景限制造成的，能給的唯一入口就是廠商的自啟動／背景執行管理頁
             fix = if (running && count > 0) Fix.AUTOSTART else Fix.NONE,
             raw = Socks5ProxyService.freezeSummary()
         )
+    }
+
+    /**
+     * 客戶端（PC／平板）連不進來時，問題可能在這一側。
+     *
+     * 熱點是 SoftAp，關閉時不會送 `onLost`，listener 會一直綁在已消失的 IP 上 ——
+     * 本機看起來一切正常（蜂巢在、狀態 RUNNING、探測也通），但外面完全連不進來。
+     * 這是「斷網」最容易被誤判成「App 壞了」的一種。
+     */
+    private fun lanInterface(c: Context): Item {
+        val running = Socks5ProxyService.isServiceRunning
+        if (!running) {
+            return Item(Level.INFO, c.getString(R.string.env_item_lan), c.getString(R.string.env_lan_na), Fix.NONE)
+        }
+        val missingMs = Socks5ProxyService.instance?.lanMissingForMs() ?: 0L
+        val (level, detail) = when {
+            missingMs >= 60_000L -> Level.WARN to c.getString(R.string.env_lan_missing, missingMs / 1000)
+            missingMs > 0L -> Level.INFO to c.getString(R.string.env_lan_missing, missingMs / 1000)
+            else -> Level.PASS to c.getString(R.string.env_lan_ok)
+        }
+        return Item(
+            level = level,
+            title = c.getString(R.string.env_item_lan),
+            detail = detail,
+            fix = Fix.NONE,
+            raw = Socks5ProxyService.instance?.lanBindSummary() ?: "unavailable"
+        )
+    }
+
+    /**
+     * 這台機器上「背景執行」實際要點哪裡。
+     *
+     * 不是為了跳轉（跳轉已經試過了，vivo 全部 not found），而是給一段可以直接
+     * 照著點的文字。跨品牌最穩的做法是教人用設定頁的搜尋框，所以優先用關鍵字。
+     */
+    private fun brandHint(c: Context): String? {
+        val brand = (Build.MANUFACTURER ?: "").lowercase()
+        return when {
+            brand.contains("vivo") || brand.contains("iqoo") ->
+                c.getString(R.string.env_freeze_hint_vivo)
+            brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
+                c.getString(R.string.env_freeze_hint_xiaomi)
+            brand.contains("oppo") || brand.contains("realme") || brand.contains("oneplus") ->
+                c.getString(R.string.env_freeze_hint_oppo)
+            brand.contains("samsung") ->
+                c.getString(R.string.env_freeze_hint_samsung)
+            else -> null
+        }
     }
 
     /** 目前預設網路是不是 Wi-Fi —— 決定「行動數據一律保持啟用」這一項有沒有意義。 */
