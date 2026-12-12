@@ -127,15 +127,10 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 **客戶端不限電腦**：任何支援 SOCKS5 的裝置都行——手機/平板用 5G-Proxy-Client 導過去，電腦用 NetRedirector 指定要轉的程式。
 
-```
-客戶端（手機 / 平板 5G-Proxy-Client、電腦 NetRedirector）
-        │ SOCKS5
-        ▼
-  手機（5G 代理伺服器）
-        │ 5G 行動網路（強制）
-        ▼
-      網際網路
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/topology-dark.svg">
+  <img src="assets/topology-light.svg" alt="拓撲：手機把 Wi-Fi 留作區網連線，對外流量走 5G 出去。SMB／NAS 流量永遠不會進入隧道。" width="1200">
+</picture>
 
 手機（伺服器）與客戶端的連法，以下三種都行：
 

@@ -127,15 +127,10 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 **클라이언트는 PC로 한정되지 않습니다**: SOCKS5를 지원하는 기기라면 무엇이든 됩니다. 폰/태블릿은 5G-Proxy-Client로 연결하고, PC는 NetRedirector로 대상 프로그램을 지정합니다.
 
-```
-클라이언트 (폰 / 태블릿의 5G-Proxy-Client, PC의 NetRedirector)
-        │ SOCKS5
-        ▼
-  폰 (5G 프록시 서버)
-        │ 5G 셀룰러 (강제)
-        ▼
-      인터넷
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/topology-dark.svg">
+  <img src="assets/topology-light.svg" alt="토폴로지: 폰은 Wi-Fi를 로컬 링크로 유지하고 인터넷 트래픽만 5G로 내보냅니다. SMB·NAS 트래픽은 터널에 들어가지 않습니다." width="1200">
+</picture>
 
 폰(서버)과 클라이언트를 연결하는 방법은 다음 세 가지 모두 가능합니다:
 

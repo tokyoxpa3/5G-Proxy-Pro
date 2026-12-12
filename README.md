@@ -125,15 +125,10 @@ One phone **with a 5G connection** is enough as the "server" — no second phone
 
 **Clients are not limited to computers**: any SOCKS5-capable device works — phones/tablets via 5G-Proxy-Client, computers via NetRedirector to target specific programs.
 
-```
-Client (5G-Proxy-Client on phone/tablet, NetRedirector on PC)
-        │ SOCKS5
-        ▼
-  Phone (5G proxy server)
-        │ 5G cellular (forced)
-        ▼
-      Internet
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/topology-dark.svg">
+  <img src="assets/topology-light.svg" alt="Topology: the phone keeps Wi-Fi as the local link while internet traffic egresses over 5G. SMB and NAS traffic never enters the tunnel." width="1200">
+</picture>
 
 All three of the following ways to connect the phone (server) and clients work:
 
