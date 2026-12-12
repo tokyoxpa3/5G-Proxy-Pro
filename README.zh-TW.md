@@ -5,9 +5,25 @@
 [<img src="assets/f-droid-badge.png" alt="Get it on F-Droid" height="80">](https://f-droid.org/packages/com.tokyoxpa3.androidproxy/)
 [<img src="assets/github-badge.png" alt="Get it on GitHub" height="80">](https://github.com/tokyoxpa3/5G-Proxy-Pro/releases/latest)
 
-一個將手機 **5G / 蜂巢式網路流量強制鎖定並透過 SOCKS5 伺服器分享**的 Android App。
+一個將手機 **5G / 蜂巢式網路流量強制鎖定並透過 SOCKS5 伺服器分享**的 Android App，免 root。
 
-使用 Android 的 `ConnectivityManager.requestNetwork()` 鎖定蜂巢式網路（TRANSPORT_CELLULAR），配合原生 C 實作的 SOCKS5 伺服器（epoll 多路複用），將經由 **5G 網路的 TCP/UDP 流量**透過代理分享給其他裝置（同 Wi-Fi 下的手機、電腦等）。
+**這個 App 解決兩件事**
+
+**1. 熱點被限速，或被判定成「熱點分享」。** 熱點能用，但跑掉幾百 MB 之後速度就崩；方案裡有一份很小、很快就用完的「熱點／分享」額度；透過熱點連的裝置比手機本身慢，甚至直接被擋。
+
+**2. 家裡的 Wi-Fi 比 5G 還慢。** 租屋族只能用房東給的那條線，偏遠地區的有線寬頻往往只到 100 Mbps，但手機的 5G 快得多。這個 App 讓你保留家用 Wi-Fi 做區網的事——NAS、印表機、投放——而對外流量改走 5G。手機自己也能這樣用：代理同時監聽 loopback。
+
+**為什麼一般的熱點會被抓到。** 熱點這件事寫在封包裡，不在設定裡。手機當路由器的時候，每個被轉發的封包離開時 TTL 都會減一（Windows 客戶端 128 → 127，Linux／macOS 64 → 63），而且帶著客戶端自己的 TCP 指紋——桌機的協定堆疊，不是 Android 的。這是電信商能讀到最便宜的兩個訊號。VPN 救不了：VPN 改的是流量從哪裡出去，不是它看起來像不像被轉發。
+
+**這個 App 換的是做法。** 手機不再當路由器，而是自己當終點。每一條連線都由手機自己重新發起，所以離開 modem 的是「一個普通 Android App 發出的普通封包」——TTL 64、Android 指紋、沒有轉發跳點。筆電只要把 SOCKS5 指向手機，它產生的流量從頭到尾不經過 tether 這條路。
+
+三個限制，先講清楚，因為它們真的會影響你：
+
+- 它是**代理，不是 VPN**。你要把程式指向它——瀏覽器、`curl`、套件管理器，或 per-process 的轉導工具。它不會透明地接管整台裝置。
+- 它拿掉的是**結構性**破口（TTL、指紋、轉發跳點）。這不等於無法偵測：電信商也會看流量型態與協定行為，那些沒變。
+- 它藏不住**用量**。方案沒流量了，任何代理都救不了。
+
+底層：使用 Android 的 `ConnectivityManager.requestNetwork()` 鎖定蜂巢式網路（TRANSPORT_CELLULAR），配合原生 C 實作的 SOCKS5 伺服器（epoll 多路複用），將經由 **5G 網路的 TCP/UDP 流量**透過代理分享給其他裝置（同 Wi-Fi 下的手機、電腦等）。
 
 > This app locks your device to the cellular (5G/4G) connection and exposes a SOCKS5 proxy over Wi-Fi, so other devices can route their traffic through the phone's cellular network. The proxy engine is a native C (epoll-based) implementation stripped via JNI.
 

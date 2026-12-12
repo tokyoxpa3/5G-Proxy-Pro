@@ -5,9 +5,25 @@
 [<img src="assets/f-droid-badge.png" alt="Get it on F-Droid" height="80">](https://f-droid.org/packages/com.tokyoxpa3.androidproxy/)
 [<img src="assets/github-badge.png" alt="Get it on GitHub" height="80">](https://github.com/tokyoxpa3/5G-Proxy-Pro/releases/latest)
 
-Android 폰의 **5G / 셀룰러 회선을 강제로 고정하고 SOCKS5 서버로 공유**하는 앱입니다.
+Android 폰의 **5G / 셀룰러 회선을 강제로 고정하고 SOCKS5 서버로 공유**하는 앱입니다. 루팅이 필요 없습니다.
 
-Android의 `ConnectivityManager.requestNetwork()`로 셀룰러 네트워크(TRANSPORT_CELLULAR)를 고정하고, 네이티브 C로 구현한 SOCKS5 서버(epoll 멀티플렉싱)를 통해 **5G 회선을 경유하는 TCP/UDP 트래픽**을 다른 기기(같은 Wi-Fi의 폰, PC 등)에 프록시로 공유합니다.
+**이 앱이 해결하는 두 가지**
+
+**1. 핫스팟이 제한되거나 테더링으로 판정될 때.** 핫스팟은 되지만 몇백 MB 지나면 속도가 무너지고, 요금제에 아주 작은 "핫스팟/테더링" 전용 한도가 따로 있으며, 테더링으로 연결한 기기가 폰 자체보다 느리거나 아예 차단됩니다.
+
+**2. 집 Wi-Fi가 5G보다 느릴 때.** 집주인이 깔아둔 회선을 그대로 쓰는 세입자, 유선이 100 Mbps까지만 들어오는 지역에서는 폰의 5G가 회선보다 훨씬 빠릅니다. 집 Wi-Fi는 NAS·프린터·캐스팅 같은 로컬 용도로 남겨두고, 인터넷 트래픽만 5G로 내보낼 수 있습니다. 폰 자신에게도 같은 방식이 적용됩니다. 프록시가 loopback에서도 수신합니다.
+
+**일반 테더링이 걸리는 이유.** 테더링은 설정이 아니라 패킷에 드러납니다. 폰이 라우터 역할을 하면 포워딩되는 모든 패킷의 TTL이 1 줄어들고(Windows 클라이언트는 128 → 127, Linux/macOS는 64 → 63), 클라이언트 자신의 TCP 지문을 그대로 달고 나갑니다. 데스크톱 스택이지 Android가 아닙니다. 통신사가 가장 싸게 읽을 수 있는 신호가 바로 이 둘입니다. VPN으로는 해결되지 않습니다. VPN은 트래픽이 어디서 나가는지만 바꾸고, 포워딩처럼 보이는지는 바꾸지 않습니다.
+
+**이 앱은 방식을 바꿉니다.** 폰이 라우터를 그만두고 스스로 종단점이 됩니다. 모든 연결을 폰이 직접 다시 열기 때문에, 모뎀을 떠나는 것은 "평범한 Android 앱이 보낸 평범한 패킷"입니다. TTL 64, Android 지문, 포워딩 홉 없음. 노트북에서 SOCKS5 프록시를 폰으로 지정하면, 그 트래픽은 테더링 경로를 지나지 않습니다.
+
+한계 세 가지는 먼저 밝혀 둡니다:
+
+- **프록시이지 VPN이 아닙니다.** 브라우저, `curl`, 패키지 관리자, 또는 프로세스 단위 리다이렉터처럼 직접 지정한 앱만 대상입니다. 기기 전체를 투명하게 잡아채지 않습니다.
+- 없애는 것은 **구조적** 흔적(TTL, 지문, 포워딩 홉)입니다. 탐지가 불가능해지는 것은 아닙니다. 통신사는 트래픽 패턴과 프로토콜 동작도 봅니다.
+- **사용량**은 숨길 수 없습니다. 데이터가 소진됐다면 어떤 프록시도 소용없습니다.
+
+내부적으로는 Android의 `ConnectivityManager.requestNetwork()`로 셀룰러 네트워크(TRANSPORT_CELLULAR)를 고정하고, 네이티브 C로 구현한 SOCKS5 서버(epoll 멀티플렉싱)를 통해 **5G 회선을 경유하는 TCP/UDP 트래픽**을 다른 기기(같은 Wi-Fi의 폰, PC 등)에 프록시로 공유합니다.
 
 > This app locks your device to the cellular (5G/4G) connection and exposes a SOCKS5 proxy over Wi-Fi, so other devices can route their traffic through the phone's cellular network. The proxy engine is a native C (epoll-based) implementation stripped via JNI.
 

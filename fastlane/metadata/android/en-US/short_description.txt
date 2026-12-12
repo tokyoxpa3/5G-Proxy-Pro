@@ -1,1 +1,1 @@
-Share your phone's 5G/4G over Wi-Fi via SOCKS5 proxy. No root, TCP/UDP, LAN-only.
+Share 5G/4G as a SOCKS5 proxy. No root, TCP/UDP, avoids hotspot detection.

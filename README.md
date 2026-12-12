@@ -5,9 +5,25 @@
 [<img src="assets/f-droid-badge.png" alt="Get it on F-Droid" height="80">](https://f-droid.org/packages/com.tokyoxpa3.androidproxy/)
 [<img src="assets/github-badge.png" alt="Get it on GitHub" height="80">](https://github.com/tokyoxpa3/5G-Proxy-Pro/releases/latest)
 
-An Android app that **locks your device to the 5G / cellular connection and shares it as a SOCKS5 proxy**.
+An Android app that **locks your device to the 5G / cellular connection and shares it as a SOCKS5 proxy**. No root required.
 
-It uses Android's `ConnectivityManager.requestNetwork()` to pin the cellular network (TRANSPORT_CELLULAR), and a native C SOCKS5 server (epoll multiplexing) to share **TCP/UDP traffic egressing over 5G** with other devices — phones on the same Wi-Fi, computers, and so on.
+**Two problems this solves**
+
+**1. Your hotspot is throttled, or flagged as tethering.** The hotspot works, but the speed collapses after a few hundred MB; your plan has a tiny separate "hotspot / tethering" quota; tethered devices are slower than the phone itself, or get blocked outright.
+
+**2. Your home Wi-Fi is slower than your 5G.** Renters stuck with whatever the landlord installed, and areas where the only wired option is 100 Mbps, often have a phone that is far faster than the line. Keep the home Wi-Fi for local things — NAS, printer, casting — while internet traffic egresses over 5G instead. The phone can do this for itself too: the proxy also listens on loopback.
+
+**Why ordinary tethering gets caught.** Tethering is visible in the packets, not in the settings. When the phone acts as a router, every forwarded packet leaves with its TTL decremented by one (a Windows client shows 128 → 127; Linux and macOS show 64 → 63) and carries the client's own TCP fingerprint — a desktop stack, not Android's. Those are the two cheapest signals a carrier can read. A VPN does not fix it: a VPN changes where traffic exits, not whether it looks forwarded.
+
+**What this app does instead.** The phone stops being a router and becomes the endpoint. Every connection is re-originated by the phone itself, so what leaves the modem is an ordinary packet from an ordinary Android app — TTL 64, Android fingerprint, no forwarding hop. Your laptop points its SOCKS5 setting at the phone, and the traffic it generates never crosses the tether path.
+
+Three limits, stated up front, because they matter:
+
+- It is a **proxy, not a VPN**. You point apps at it — browsers, `curl`, package managers, or a per-process redirector. It does not transparently capture the whole device.
+- It removes the **structural** tell (TTL, fingerprint, forwarding hop). That is not the same as being undetectable: carriers also watch volume patterns and protocol behaviour, and those are unchanged.
+- It cannot hide **volume**. If the plan is simply out of data, no proxy helps.
+
+Under the hood: it uses Android's `ConnectivityManager.requestNetwork()` to pin the cellular network (TRANSPORT_CELLULAR), and a native C SOCKS5 server (epoll multiplexing) to share **TCP/UDP traffic egressing over 5G** with other devices — phones on the same Wi-Fi, computers, and so on.
 
 ---
 

@@ -1,1 +1,1 @@
-免 root 將手機 5G/4G 透過 Wi-Fi 以 SOCKS5 共享給電腦/平板，支援 TCP/UDP，僅限區域網路。
+免 root 將手機 5G/4G 以 SOCKS5 共享給電腦/平板，TCP/UDP，避開熱點偵測。

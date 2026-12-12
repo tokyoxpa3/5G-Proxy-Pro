@@ -1,3 +1,5 @@
+Two problems this solves: (1) your hotspot is throttled or flagged as tethering — traffic leaves the phone as ordinary Android packets (TTL 64, Android TCP fingerprint, no forwarding hop) instead of a forwarded hop from a desktop; (2) your home Wi-Fi is slower than your 5G — keep the home network for local devices, send internet traffic out over cellular instead.
+
 Turn your 5G phone into a private SOCKS5 proxy for your laptop, tablet and other devices. Share your unlimited 5G/4G data over Wi-Fi, hotspot or USB tethering — no root required.
 
 Perfect for: sharing 5G to a laptop on the go, bypassing hotel/café Wi-Fi limits, giving IoT or dev boards cellular access, or getting a real mobile IP for testing.
