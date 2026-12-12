@@ -1,4 +1,4 @@
-Two problems this solves: (1) your hotspot is throttled or flagged as tethering — traffic leaves the phone as ordinary Android packets (TTL 64, Android TCP fingerprint, no forwarding hop) instead of a forwarded hop from a desktop; (2) your home Wi-Fi is slower than your 5G — keep the home network for local devices, send internet traffic out over cellular instead.
+Two problems this solves: (1) your hotspot is throttled or flagged as tethering — traffic leaves the phone as ordinary Android packets (TTL 64, Android TCP fingerprint, no forwarding hop) instead of a forwarded hop from a desktop; (2) your home Wi-Fi is slower than your 5G — keep the home network for local devices, send internet traffic out over cellular instead. Run Pro and Client on the same phone and only public unicast enters the tunnel, so SMB/NAS keep working at LAN speed while internet traffic uses 5G.
 
 Turn your 5G phone into a private SOCKS5 proxy for your laptop, tablet and other devices. Share your unlimited 5G/4G data over Wi-Fi, hotspot or USB tethering — no root required.
 
