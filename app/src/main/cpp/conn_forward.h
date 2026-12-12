@@ -129,6 +129,26 @@ int conn_forward_eof_reap(time_t now, time_t eof_since, time_t last_progress, ti
  */
 #define CONN_STALL_LOWRATE_GRACE_SEC 10
 
+/* ================= 低速規則的「武裝」必須會過期（2026-12-12 / 1.9.2） =================
+ *
+ * 上面那條規則有第二個失效方向，2026-12-12 由「POE2 進選角畫面不到 15 秒就斷線」
+ * 追出來：門檻用的 `dl_fast_window_bytes` 在「本窗口沒有位元組」時**刻意不清零**
+ * （保留停止前那個窗口的速度，見 .c 的欄位說明）。結果是一條連線只要曾經出現
+ * 過一次 >=32KB/2s 的爆量，就**永久處於武裝狀態** —— 之後任何 4 秒下行靜默
+ * （而 10 秒寬限早在建連第 10 秒就到期了）都會被判定成出口死亡並 RST。
+ *
+ * 實際形狀：選角畫面載入角色／資源（爆量）→ 伺服器沉默等你選人 → 第 12 秒被砍。
+ * 串流結束後的空窗、暫停中的影片、停在選單的遊戲，全都是同一個形狀。
+ *
+ * 正確語意是「**剛才**還很快、現在停了」，不是「**曾經**很快」。所以判定時必須
+ * 同時問「那個爆量窗口是什麼時候發生的」：超過 CONN_STALL_LOWRATE_ARM_SEC 就
+ * 視為過期，這條連線此刻是閒置而不是停滯，交給 starved(20s) 的基線規則處理。
+ *
+ * 取 6 秒 = 判定靜默(4s) + 一個 2 秒掃描週期的餘裕：真正的黑洞（爆量後立刻停）
+ * 一定落在窗口內，不會因為這道閘門而漏殺。
+ */
+#define CONN_STALL_LOWRATE_ARM_SEC 6
+
 /* ================= 低碼率停滯（starved）判定 =================
  *
  * 第三條規則要補的洞（2026-12-09）：低速規則要求「2 秒窗口 >= 32KB」，
@@ -205,6 +225,32 @@ int conn_forward_eof_reap(time_t now, time_t eof_since, time_t last_progress, ti
 int conn_stall_expired(time_t now, time_t last_progress,
                        uint64_t prev_window_bytes, int stall_sec,
                        uint64_t min_bytes);
+
+/* 這個「>=min_bytes 的窗口」還算新鮮嗎？純函式。
+ *
+ * 用途：授權任何「因為剛才還很快、所以現在應該是壞了」的快速回收。
+ * 三種回 0：窗口從未發生（window_at == 0）、窗口太小、窗口太舊（> arm_sec）、
+ * 以及時鐘倒退。
+ *
+ * [2026-12-12] 抽出來的原因是同一個閘門有兩個使用者：低速規則與黑洞判定。
+ * 少了它，兩者都會把「**曾經**很快」當成「**剛才**很快」—— 前者讓選角畫面
+ * 在第 12 秒被砍，後者讓 333 bytes 的閒置連線被當成路徑黑洞。
+ */
+int conn_window_is_fresh(time_t now, time_t window_at, uint64_t window_bytes,
+                         uint64_t min_bytes, int arm_sec);
+
+/* 低速規則的完整判定（含「武裝必須是新鮮的」這道閘門）。純函式。
+ *
+ *   window_at      那個 >=min_bytes 的非零窗口發生的時刻（0 = 從未有過）
+ *   window_bytes   該窗口的位元組數（呼叫端保留「停止前那個窗口」，不清零）
+ *
+ * 與 conn_stall_expired() 的差別只有一點：那個函式不知道窗口是什麼時候的，
+ * 所以對「曾經快、現在閒置」的連線會永遠判定成立。這支補上時間維度。
+ *
+ * 回 0 的三種情況：窗口從未發生、窗口已過期（> ARM_SEC）、時鐘倒退。
+ */
+int conn_stall_lowrate(time_t now, time_t last_progress, time_t window_at,
+                       uint64_t window_bytes, int stall_sec, uint64_t min_bytes);
 
 /* 回 1 表示「這條連線本來穩定在收資料，現在停了」，應回收該連線。純函式。
  *

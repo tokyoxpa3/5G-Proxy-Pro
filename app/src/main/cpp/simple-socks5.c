@@ -56,7 +56,7 @@ extern void release_java_socket(int fd);
 
 /* 每次改動 native 行為就更新這一行：它是「這支 .so 到底是哪個版本」的唯一
  * 可信來源（dumpsys 的 versionCode 只代表磁碟上的 APK，不代表已載入的 .so）。 */
-#define NR_PROXY_BUILD_TAG "1.9.1 / udp-buf2M + nodelay-at-accept + lowrate-grace + dl-window + clock-guard + baseline-starved + tcpinfo-split"
+#define NR_PROXY_BUILD_TAG "1.9.2 / udp-buf2M + nodelay-at-accept + arm-expiry + blackhole-gate + dl-window + clock-guard + baseline-starved + tcpinfo-split + keepalive60"
 
 #define BUFFER_SIZE (64 * 1024)
 #define MAX_EVENTS 512
@@ -142,6 +142,11 @@ typedef struct full_conn_t {
      * 它代表的是「停止之前那個窗口的速度」，正是判定所需的依據。 */
     uint64_t dl_fast_sampled_bytes;
     uint64_t dl_fast_window_bytes;
+    /* [武裝過期 2026-12-12] 上面那個窗口是**什麼時候**發生的。
+     * 只有窗口大小不夠：不清零的設計讓「曾經爆量」的連線永久武裝，
+     * 於是選角畫面／閒置選單／串流空窗都會在 4 秒後被當成出口死亡。
+     * 判定改用 conn_stall_lowrate()，它會拒絕太舊的窗口。 */
+    time_t dl_fast_window_at;
     /* [低碼率停滯 2026-12-09] 最近 CONN_STALL_STARVED_SAMPLES 個**非零** 2 秒
      * 窗口的環形緩衝。基線 = 它們的平均，代表「這條連線本來穩定在收多少資料」。
      *
@@ -361,9 +366,15 @@ static void optimize_udp_socket(int fd) {
  * tcp_retries2 要十幾分鐘才會把連線判死。在那之前 recv() 永遠不會回錯，
  * 上層完全沒有事件可用 —— 這就是「沒斷線但極慢」的來源。
  *
- * 開 keepalive 之後：連線閒置 5 秒就送探測，連續 3 次（間隔 2 秒）沒回應
- * ⇒ 約 5+2*3=11 秒 kernel 就會把連線標成 ETIMEDOUT，epoll 立刻回報
+ * 開 keepalive 之後：連線閒置 30 秒就送探測，連續 3 次（間隔 10 秒）沒回應
+ * ⇒ 約 30+10*3=60 秒 kernel 就會把連線標成 ETIMEDOUT，epoll 立刻回報
  * EPOLLERR/EPOLLHUP，事件迴圈把這條收掉，客戶端重連即可。
+ *
+ * [2026-12-12] 原本是 5/2/3（約 11 秒判死），太激進：健康的閒置連線（遊戲選角、
+ * 串流空窗、聊天室）只要探測封包剛好連續掉三次就會被 kernel 判死，而它其實完全
+ * 正常。真正的黑洞現在有更準的證據可用（TCP_INFO 的 unacked/last_ack，3 秒），
+ * 這支退居「完全沒有資料在飛」時的兜底，60 秒已經足夠。順帶把每 5 秒一次的
+ * 蜂巢喚醒拉長到 30 秒。
  *
  * ⚠️ 不要用 TCP_USER_TIMEOUT 取代：它管的是「送出的資料多久沒被 ACK」，
  * 而這裡的病徵是「收不到資料」，套上去不會有任何效果。
@@ -383,8 +394,8 @@ static void optimize_udp_socket(int fd) {
 
 static void enable_target_keepalive(int fd) {
     int on = 1;
-    int idle = 5;   /* 閒置幾秒開始探測 */
-    int intvl = 2;  /* 探測間隔 */
+    int idle = 30;  /* 閒置幾秒開始探測（原 5：健康閒置連線會被誤判） */
+    int intvl = 10; /* 探測間隔（原 2） */
     int cnt = 3;    /* 幾次沒回應就判死 */
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
@@ -444,6 +455,7 @@ static void conn_shift_times(full_conn_t *c, time_t delta) {
     if (c->last_progress)    c->last_progress += delta;
     if (c->last_dl_progress) c->last_dl_progress += delta;
     if (c->created_at)       c->created_at += delta;
+    if (c->dl_fast_window_at) c->dl_fast_window_at += delta;
     if (c->eof_since)        c->eof_since += delta;
     if (c->target_eof_since) c->target_eof_since += delta;
     /* dl_win_ring 只有位元組數、沒有時間戳，不需要平移。 */
@@ -926,7 +938,16 @@ static void* worker_loop_safe(void* arg) {
                         int cls = conn_classify_stall(&ti);
                         int reap = 0;
                         const char *why = NULL;
-                        if (cls == CONN_PROBE_BLACKHOLE) {
+                        /* [2026-12-12] 黑洞也要有「剛才還很快」這個前提。
+                         * 實測（手機 logcat 08:14~08:15）舊版在 40 秒內用
+                         * blackhole 砍掉 6 條連線，窗口全是 333 bytes、
+                         * retrans=0 —— 真正的黑洞會被 kernel 重傳，retrans
+                         * 不可能停在 0。那些是閒置連線，不是黑洞。 */
+                        if (cls == CONN_PROBE_BLACKHOLE &&
+                            conn_window_is_fresh(now, curr->dl_fast_window_at,
+                                                 curr->dl_fast_window_bytes,
+                                                 CONN_STALL_LOWRATE_MIN_BYTES,
+                                                 CONN_STALL_LOWRATE_ARM_SEC)) {
                             reap = 1;
                             why = "blackhole";
                         } else if (cls == CONN_PROBE_UNKNOWN &&
@@ -1022,6 +1043,9 @@ static void* worker_loop_safe(void* arg) {
                     if (fdelta > 0) {
                         fcurr->dl_fast_window_bytes = fdelta;
                         fcurr->dl_fast_sampled_bytes = fcurr->dl_bytes;
+                        /* [武裝過期 2026-12-12] 記下這個窗口的時刻。
+                         * 少了它，「>=32KB 的窗口」會永久有效 —— 見判定端。 */
+                        fcurr->dl_fast_window_at = now;
                         // [低碼率停滯] 把這個**非零**窗口推進基線環形緩衝。
                         // 環滿時先扣掉即將被覆蓋的最舊樣本，dl_win_sum 永遠
                         // 等於環內樣本之和，不必每輪重算 8 個元素。
@@ -1068,25 +1092,32 @@ static void* worker_loop_safe(void* arg) {
                          *   UNKNOWN   → 沒有證據，兩條舊規則照舊。 */
                         query_tcpinfo(fcurr->target_fd, &ti);
                         int cls = conn_classify_stall(&ti);
-                        if (cls == CONN_PROBE_BLACKHOLE) {
+                        if (cls == CONN_PROBE_BLACKHOLE &&
+                            conn_window_is_fresh(now, fcurr->dl_fast_window_at,
+                                                 fcurr->dl_fast_window_bytes,
+                                                 CONN_STALL_LOWRATE_MIN_BYTES,
+                                                 CONN_STALL_LOWRATE_ARM_SEC)) {
                             reap = 1;
                             why = "blackhole";
-                        } else if (cls == CONN_PROBE_PEER_IDLE) {
-                            if (conn_stall_starved(now, fcurr->last_dl_progress,
-                                                   baseline,
-                                                   (int)fcurr->dl_win_count)) {
-                                reap = 1;
-                                why = "starved";
-                            }
-                        } else if (!conn_in_grace_period(now, fcurr->created_at,
+                        } else if (!ti.valid &&
+                                   !conn_in_grace_period(now, fcurr->created_at,
                                                          CONN_STALL_LOWRATE_GRACE_SEC) &&
-                                   conn_stall_expired(now, fcurr->last_dl_progress,
+                                   conn_stall_lowrate(now, fcurr->last_dl_progress,
+                                                      fcurr->dl_fast_window_at,
                                                       fcurr->dl_fast_window_bytes,
                                                       CONN_STALL_LOWRATE_SEC,
                                                       CONN_STALL_LOWRATE_MIN_BYTES)) {
-                            /* 寬限期只套用在低速規則：基線規則要求 6 個非零窗口
-                             * （≈12 秒）才承認「這條連線在串流」，本身已經涵蓋了
-                             * slow start 與首個回應的等待，不需要再擋一次。 */
+                            /* [2026-12-12] 這條規則現在只當「拿不到 tcp_info」時的
+                             * 後備。原本它在 UNKNOWN（有心跳段在飛、ACK 還新鮮）時
+                             * 也會砍，那是把「沒有證據」當成「有問題」—— POE2 選角、
+                             * WorkBuddy 空窗都是這樣被誤殺的。
+                             *
+                             * 判讀順序因此變成：
+                             *   BLACKHOLE（有段在飛、3 秒沒 ACK）→ 砍，硬證據
+                             *   PEER_IDLE（沒有東西在飛）      → 只走 starved(20s)
+                             *   UNKNOWN（無結論）              → 只走 starved(20s)
+                             *   讀不到 tcp_info                → 舊規則（含武裝過期）
+                             * 真黑洞仍會在 3 秒內被抓到；「對端沒送」不再被砍。 */
                             reap = 1;
                             why = "low-rate";
                         } else if (conn_stall_starved(now, fcurr->last_dl_progress,
@@ -1229,6 +1260,8 @@ static void handoff_to_worker(int client_fd, int target_fd) {
     full->dl_prev_window_bytes = 0;
     full->dl_fast_sampled_bytes = 0;
     full->dl_fast_window_bytes = 0;
+    /* [武裝過期] 0 = 這條連線還沒有任何「剛才很快」的紀錄，槽位重用必須清掉。 */
+    full->dl_fast_window_at = 0;
     /* [低碼率停滯] 槽位重用必須清空基線：沿用上一條連線的樣本會讓新連線
      * 一出生就被算成「本來穩定在收資料」，20 秒後被誤殺。 */
     memset(full->dl_win_ring, 0, sizeof(full->dl_win_ring));
@@ -1245,8 +1278,8 @@ static void handoff_to_worker(int client_fd, int target_fd) {
 
     set_nonblocking(client_fd); set_nonblocking(target_fd);
     optimize_socket(client_fd); optimize_socket(target_fd);
-    // [出口 keepalive 2026-12-09] 只對蜂巢側：讓 kernel 在 ~11 秒內把
-    // 黑洞的連線判死，而不是等十幾分鐘的重傳退避。
+    // [出口 keepalive 2026-12-09] 只對蜂巢側：讓 kernel 在 ~60 秒內把
+    // 黑洞的連線判死，而不是等十幾分鐘的重傳退避（2026-12-12 由 11 秒放寬）。
     enable_target_keepalive(target_fd);
 
     full->client_events = EPOLLIN | EPOLLRDHUP;

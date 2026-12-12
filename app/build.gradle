@@ -80,8 +80,15 @@ android {
         //        更慢。現在 unacked>0 且 ACK 空窗 >=3 秒判黑洞立刻回收；
         //        unacked==0 且 notsent==0 判對端沒送，抑制低速規則（starved 的
         //        20 秒兜底保留）；其餘形狀沒有證據，交回舊規則。
-        versionCode 41
-        versionName "1.9.1"
+        // 1.9.2：低速規則的「武裝」加上過期時間，並且不再由 UNKNOWN 授權。
+        //        原本「>=32KB/2s 的窗口」在沒有位元組時不清零，一條曾經爆量的
+        //        連線就永久武裝 —— 選角畫面載完資源、伺服器沉默等你選人，建連
+        //        第 12 秒（10 秒寬限 + 4 秒靜默）就被 RST。現在窗口超過 6 秒即
+        //        過期；且只有「完全讀不到 tcp_info」時才允許這條規則當後備，
+        //        UNKNOWN 一律回到 starved(20s)。keepalive 由 5/2/3（11 秒判死）
+        //        放寬為 30/10/3（60 秒），健康閒置連線不再被誤判。
+        versionCode 42
+        versionName "1.9.2"
         
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'

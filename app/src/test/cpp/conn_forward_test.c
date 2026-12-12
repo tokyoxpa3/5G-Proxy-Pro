@@ -177,6 +177,47 @@ static void test_stall_expired(void) {
     CHECK(conn_stall_expired(1000, 990, 120ULL * 1024ULL, 30, HIGH) == 0);
 }
 
+/* [武裝過期 2026-12-12] 低速規則必須分得出「**剛才**很快」與「**曾經**很快」。
+ *
+ * 缺陷現場：POE2 進選角畫面 → 載入角色／資源（一次 >=32KB/2s 的爆量）→
+ * 伺服器沉默等你選人 → 建連第 12 秒被 RST（10 秒寬限到期 + 4 秒靜默）。
+ * 根因是門檻用的窗口值在「本窗口沒有位元組」時不清零，於是武裝永不過期。
+ * 串流結束後的空窗、暫停中的影片、停在選單的遊戲都是同一個形狀。 */
+static void test_stall_lowrate(void) {
+    const time_t T = 1000000;
+    const uint64_t LOW = 32ULL * 1024ULL;
+    const uint64_t BURST = 200ULL * 1024ULL;
+    const int SEC = CONN_STALL_LOWRATE_SEC;
+    const time_t ARM = CONN_STALL_LOWRATE_ARM_SEC;
+
+    /* 從未爆量 → 不判定（心跳、長輪詢、SSE 單事件） */
+    CHECK(conn_stall_lowrate(T, T - 10, 0, 0, SEC, LOW) == 0);
+
+    /* 爆量剛發生、靜默已滿 4 秒 → 判定（真黑洞：快完之後立刻停） */
+    CHECK(conn_stall_lowrate(T, T - 4, T - 5, BURST, SEC, LOW) == 1);
+
+    /* 邊界：爆量剛好在 ARM 秒之前仍判定；多 1 秒就過期 */
+    CHECK(conn_stall_lowrate(T, T - 10, T - ARM, BURST, SEC, LOW) == 1);
+    CHECK(conn_stall_lowrate(T, T - 10, T - ARM - 1, BURST, SEC, LOW) == 0);
+
+    /* 選角畫面／閒置選單：爆量在 40 秒前，之後完全靜止 → 不得用低速規則砍 */
+    CHECK(conn_stall_lowrate(T, T - 30, T - 40, BURST, SEC, LOW) == 0);
+
+    /* 窗口本身沒過門檻 → 不判定（即使時間新鮮） */
+    CHECK(conn_stall_lowrate(T, T - 10, T - 1, LOW - 1, SEC, LOW) == 0);
+
+    /* 時鐘被往回調（now < window_at）→ 不判定 */
+    CHECK(conn_stall_lowrate(T, T - 10, T + 5, BURST, SEC, LOW) == 0);
+
+    /* 同一個閘門也用在黑洞判定：窗口太小或太舊就不能授權快速回收。
+     * 實測誤判現場是 333 bytes 的閒置連線被當成黑洞（retrans=0）。 */
+    CHECK(conn_window_is_fresh(T, T - 1, BURST, LOW, ARM) == 1);
+    CHECK(conn_window_is_fresh(T, T - 1, 333, LOW, ARM) == 0);
+    CHECK(conn_window_is_fresh(T, T - ARM - 1, BURST, LOW, ARM) == 0);
+    CHECK(conn_window_is_fresh(T, 0, BURST, LOW, ARM) == 0);
+    CHECK(conn_window_is_fresh(T, T + 5, BURST, LOW, ARM) == 0);
+}
+
 /* [低碼率停滯] 基線比對，專門抓 16~128kbps 這段真空帶。
  *
  * 為什麼需要（2026-12-09）：低速規則要求「2 秒窗口 >= 32KB」（16KB/s），
@@ -375,6 +416,7 @@ int main(void) {
     test_eof_reap();
     test_should_rst();
     test_stall_expired();
+    test_stall_lowrate();
     test_stall_starved();
     test_classify_stall();
     test_grace_period();

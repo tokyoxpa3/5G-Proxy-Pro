@@ -63,6 +63,36 @@ int conn_stall_expired(time_t now, time_t last_progress,
     return (now - last_progress >= stall_sec) ? 1 : 0;
 }
 
+/* [武裝過期 2026-12-12] 低速規則的「剛才還很快」必須是**剛才**。
+ * 只問窗口多大會讓一條曾經爆量、現在閒置的連線永久武裝 —— 見 conn_forward.h。 */
+int conn_window_is_fresh(time_t now, time_t window_at, uint64_t window_bytes,
+                         uint64_t min_bytes, int arm_sec) {
+    /* 從未出現過達門檻的窗口：本來就是低速/閒置連線，沒有「剛才很快」可言。 */
+    if (window_at == 0) return 0;
+
+    /* 窗口本身沒過門檻。 */
+    if (window_bytes < min_bytes) return 0;
+
+    /* 系統時鐘被往回調：相對差失去意義，寧可不判定。 */
+    if (now < window_at) return 0;
+
+    /* 爆量已經超過 arm_sec：此刻是「閒置」，不是「停滯」。 */
+    return (now - window_at <= (time_t)arm_sec) ? 1 : 0;
+}
+
+int conn_stall_lowrate(time_t now, time_t last_progress, time_t window_at,
+                       uint64_t window_bytes, int stall_sec, uint64_t min_bytes) {
+    /* 窗口太舊或太小 ⇒ 這條連線此刻是閒置，不是停滯。
+     * 這種形狀交給 starved(20s) 的基線規則，它看的是「本來穩定收多少」，
+     * 不會因為一次歷史爆量就永遠武裝。 */
+    if (!conn_window_is_fresh(now, window_at, window_bytes, min_bytes,
+                              CONN_STALL_LOWRATE_ARM_SEC)) {
+        return 0;
+    }
+
+    return conn_stall_expired(now, last_progress, window_bytes, stall_sec, min_bytes);
+}
+
 int conn_stall_starved(time_t now, time_t last_progress,
                        uint64_t baseline_bytes, int samples) {
     /* 從未轉發過任何位元組：連線剛建立或握手階段，不屬於「停滯」。 */
