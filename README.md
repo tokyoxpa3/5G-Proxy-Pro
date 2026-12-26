@@ -138,6 +138,37 @@ All three of the following ways to connect the phone (server) and clients work:
 
 > 💡 Whichever way the phone and clients are connected, **all traffic leaving through the SOCKS5 proxy uses the phone's own 5G connection** — 5G-Proxy-Pro enforces this. If the phone itself is online over Wi-Fi, its local traffic prefers Wi-Fi, but proxied traffic always goes over 5G.
 
+### The three-piece setup: what runs where
+
+| App | Platform | Role | Notes |
+|---|---|---|---|
+| **5G Proxy Pro** (this project) | Android | Server | Runs on the phone **with the SIM**; locks onto cellular and exposes SOCKS5 |
+| [5G Proxy Client](https://github.com/tokyoxpa3/5G-Proxy-Client) | Android | Client | TUN routes the whole phone/tablet into Pro; per-app split, private ranges stay local |
+| [NetRedirector](https://github.com/tokyoxpa3/NetRedirector) | Windows | Client | Driver-level (WinDivert) per-process rules, so games/updaters/UDP are covered too |
+
+Three common setups (one phone is enough):
+
+**A. Laptop/desktop over 5G** (Pro + NetRedirector)
+
+1. Start Pro on the phone with the SIM → note the "Wi-Fi proxy" `IP:1080`
+2. Put the computer on the same Wi-Fi (or the phone's hotspot, or USB tethering) → run NetRedirector as administrator
+3. Add a SOCKS5 entry under Proxies → open Monitor → right-click the process eating traffic → create rule → set protocol to **ALL** (TCP + UDP)
+4. Verify: `curl -x socks5h://PHONE_IP:1080 https://ipv4.icanhazip.com` should match the "Cellular IP" shown in Pro
+
+**B. Another phone/tablet entirely over 5G** (Pro + Client)
+
+1. Install Client → server = Pro's `IP`, port `1080` (when Client is on the phone's hotspot, tap "📡 Use gateway IP") → enable "UDP relay over TCP" and "Remote DNS"
+2. To keep some apps on the local network → tunnel mode "Exclude selected apps"
+3. Start the tunnel → verify as above
+
+**C. Same phone: LAN over Wi-Fi, internet over 5G** (Pro + Client on one device)
+
+1. Install both Pro and Client on the same phone, start Pro
+2. Client server = the phone's own Wi-Fi IP (e.g. `192.168.1.178`); mode "Exclude selected apps" with "Coexist with 5G Proxy Pro" ticked — Client keeps Pro outside the tunnel so the two don't fight over the single VpnService slot
+3. Only public unicast enters the tunnel; private ranges (10/8, 172.16/12, 192.168/16, link-local, IPv6 ULA) stay on the local link → NAS/SMB/printers at LAN speed, internet over 5G
+
+**When Client connects to the phone's hotspot**: Pro sits on the hotspot gateway (e.g. `192.168.43.1`), and Android picks a new subnet every time the hotspot restarts. Client's "📡 Use gateway IP" button fills in the current Wi-Fi gateway in one tap; with "Auto-fill Wi-Fi gateway IP (phone hotspot)" enabled it is filled on app open, network changes, before starting the tunnel, and on boot auto-start / Quick Settings tile. (Do not enable it for setup C — there the gateway is the router, not Pro.)
+
 ### Steps
 
 1. Open the app (5G Proxy Pro)

@@ -140,6 +140,37 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 > 💡 不管手機用哪種方式跟客戶端連，**經由 SOCKS5 代理出去的流量全都走手機自己的 5G 行動網路**——這是 5G-Proxy-Pro 強制的。若手機本身連著 WiFi 上網，本機雖優先使用 WiFi 線路，但代理出去的流量一律走 5G。
 
+### 三件套：誰裝在哪、走哪條路
+
+| App | 平台 | 角色 | 說明 |
+|---|---|---|---|
+| **5G Proxy Pro**（本專案） | Android | 伺服器 | 裝在**有那張 SIM 卡**的手機；鎖定蜂巢網路，開 SOCKS5 出口 |
+| [5G Proxy Client](https://github.com/tokyoxpa3/5G-Proxy-Client) | Android | 客戶端 | 用 TUN 把整台手機／平板導進 Pro；可 per-App 分流、私網不進隧道 |
+| [NetRedirector](https://github.com/tokyoxpa3/NetRedirector) | Windows | 客戶端 | 驅動層（WinDivert）per-process 規則，遊戲／更新器／UDP 也能走代理 |
+
+三種常見情境（一支手機就夠）：
+
+**A. 筆電／桌機走 5G**（Pro + NetRedirector）
+
+1. 有 SIM 的手機裝 Pro → 啟動 → 記下「Wi-Fi 代理」`IP:1080`
+2. 電腦與手機同一個 Wi-Fi（或手機開熱點、或 USB 分享）→ 以管理員身分開 NetRedirector
+3. Proxies 分頁新增 SOCKS5 → 填 `IP:1080` → Monitor 分頁按開始 → 對吃流量的進程右鍵建規則 → **協議選 ALL**（TCP + UDP）
+4. 驗證：`curl -x socks5h://手機IP:1080 https://ipv4.icanhazip.com` 應等於 Pro 顯示的「行動網路 IP」
+
+**B. 另一支手機／平板整台走 5G**（Pro + Client）
+
+1. 裝 Client → 伺服器填 Pro 的 `IP`、埠 `1080`（Client 連的是手機熱點時，按「📡 代入閘道 IP」一鍵填入）→ 建議勾「UDP relay 走 TCP」與「Remote DNS」
+2. 想讓某些 App 走本機 → 隧道模式選「排除勾選的 App」
+3. 啟動隧道 → 驗證同上
+
+**C. 同一支手機：區網走 Wi-Fi、外網走 5G**（Pro + Client 同機）
+
+1. 同一支手機同時裝 Pro 與 Client，Pro 啟動
+2. Client 伺服器填本機 Wi-Fi IP（例 `192.168.1.178`）；隧道模式選「排除勾選的 App」並勾「同機共存（5G Proxy Pro）」——Client 會把 Pro 留在隧道外，兩者才不會互相搶 VpnService
+3. Client 只把公網單播導進隧道，私網網段（10/8、172.16/12、192.168/16、link-local、IPv6 ULA）留在原本的連線上 → NAS／SMB／印表機走區網，對外走 5G
+
+**Client 連的是手機熱點時**：Pro 就跑在熱點的閘道上（例 `192.168.43.1`），而 Android 熱點每次重開都會換網段。Client 的「📡 代入閘道 IP」按鈕可一鍵填入目前 Wi-Fi 閘道；勾選「自動代入 Wi-Fi 閘道 IP（手機熱點）」後，開 App、網路變化、啟動隧道前，以及開機自啟／快速設定磁貼啟動時都會自動代入，不用每次手動改。（同機 Wi-Fi 情境 C 不要勾這個，因為閘道是路由器，不是 Pro。）
+
 ### 操作步驟
 
 1. 開啟 App（5G Proxy Pro）
