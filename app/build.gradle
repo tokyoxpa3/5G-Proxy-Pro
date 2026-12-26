@@ -87,8 +87,14 @@ android {
         //        過期；且只有「完全讀不到 tcp_info」時才允許這條規則當後備，
         //        UNKNOWN 一律回到 starved(20s)。keepalive 由 5/2/3（11 秒判死）
         //        放寬為 30/10/3（60 秒），健康閒置連線不再被誤判。
-        versionCode 42
-        versionName "1.9.2"
+        // 1.9.3：出口變更的雙來源去重（Kotlin 側，native 行為未變）。STUN 與 ECHO
+        //        各自比對基線、各自清連線，一次真實換 IP 會被先後判成兩次變更；
+        //        ECHO 最多晚 5 分鐘，第二次會把已經在新出口上重建的連線整批砍掉
+        //        （實測 01:06:13 清 2 條 → 01:10:44 再清 49 條）。現在不同來源在
+        //        10 分鐘窗口內回報的變更視為追認，只更新基線不清連線；同來源
+        //        再次回報變更仍照常清理。
+        versionCode 43
+        versionName "1.9.3"
         
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'

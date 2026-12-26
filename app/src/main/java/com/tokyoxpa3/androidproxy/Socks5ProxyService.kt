@@ -10,6 +10,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import android.content.SharedPreferences
+import com.tokyoxpa3.androidproxy.network.EgressChangeDedup
 import com.tokyoxpa3.androidproxy.network.EgressProbeBackoff
 import com.tokyoxpa3.androidproxy.network.NetworkHealthClassifier
 import com.tokyoxpa3.androidproxy.network.NetworkHealthStatus
@@ -68,6 +69,16 @@ class Socks5ProxyService : Service() {
      */
     @Volatile private var lastEchoIp: String? = null
     @Volatile private var lastStunIp: String? = null
+    /**
+     * [雙來源去重 2026-12-27] 上次因「出口 IP 變更」清理連線的時間與來源。
+     *
+     * 一次真實換 IP 會被 STUN 與 ECHO 先後看到（ECHO 最多晚一個校正週期）。
+     * 沒有這兩個欄位時，第二個來源會把同一件事再判成一次變更，把已經在新出口上
+     * 重建的健康連線整批砍掉（實測 01:06:13 STUN 清 2 條 → 01:10:44 ECHO 清 49 條）。
+     * 判定規則見 [EgressChangeDedup]。
+     */
+    @Volatile private var lastEgressResetAt = 0L
+    @Volatile private var lastEgressResetSource: PublicIPChecker.Source? = null
     /** echo/STUN 都不可用時的本機 IPv6 出口。僅供顯示，不參與比對。 */
     @Volatile private var lastLocalEgressIp: String? = null
     /** 連續探測失敗次數；達到門檻代表進入「盲區」。 */
@@ -623,6 +634,8 @@ class Socks5ProxyService : Service() {
                 lastEgressSource = null
                 lastEchoIp = null
                 lastStunIp = null
+                lastEgressResetAt = 0L
+                lastEgressResetSource = null
                 lastLocalEgressIp = null
                 consecutiveProbeFailures = 0
                 egressProbeStaleSince = 0L
@@ -1158,6 +1171,8 @@ class Socks5ProxyService : Service() {
      *    共用一個欄位會讓其中一方把另一方的變更蓋掉。
      *  - **盲區恢復**：連續失敗達到門檻後，若恢復時仍沒有基線（啟動後從未成功），
      *    就無法證明出口沒變 → 保守清理一次，避免連線卡在黑洞裡等 300 秒逾時。
+     *  - **同一件事只清一次**：STUN 與 ECHO 會先後看到同一次換 IP，第二個來源
+     *    只追認、不再清理（見 [EgressChangeDedup]）。
      */
     private fun handleEgressProbe(result: PublicIPChecker.Result) {
         // 只留摘要、不逐次寫 log：探測每 15~30 秒一次，寫進環形緩衝會把其他訊息沖掉。
@@ -1229,11 +1244,29 @@ class Socks5ProxyService : Service() {
                 )
             }
             previous != ip -> {
-                AppLog.w(
-                    TAG,
-                    "出口 IP 已變更（$previous → $ip [${result.source}]），清理綁在舊出口的連線"
-                )
-                resetStaleConnections("egress_ip_changed")
+                // [雙來源去重 2026-12-27] 見 [EgressChangeDedup]：另一個來源剛清過
+                // 同一次換 IP 時，這次只是追認，只更新基線、不再砍連線。
+                val src = result.source ?: return
+                val now = System.currentTimeMillis()
+                if (EgressChangeDedup.isCatchUp(
+                        lastEgressResetSource, lastEgressResetAt, src, now
+                    )
+                ) {
+                    AppLog.i(
+                        TAG,
+                        "出口 IP 變更（$previous → $ip [$src]）是 " +
+                            "${lastEgressResetSource} 在 ${(now - lastEgressResetAt) / 1000}s 前" +
+                            "已處理過的同一件事，只更新基線不重複清理"
+                    )
+                } else {
+                    AppLog.w(
+                        TAG,
+                        "出口 IP 已變更（$previous → $ip [$src]），清理綁在舊出口的連線"
+                    )
+                    resetStaleConnections("egress_ip_changed")
+                    lastEgressResetAt = now
+                    lastEgressResetSource = src
+                }
             }
         }
     }
